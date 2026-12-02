@@ -113,7 +113,45 @@ real module (see `test_erd_introspection`).
   six-kilobyte tiles splits four ways instead of collapsing onto one lane.
   Applying that floor in elements alone was wrong for exactly this reason --
   see the 2026-11-20 entry above.
-* **Measured performance (4-vCPU shared VM, load average ~2.2)**: the AVX2
+* **Single-query packed-word loads** (2026-12-02). The four-neuron AVX2
+  kernel used four individual packed-byte fetches per row and 20 trits. It now
+  loads exactly four bytes with alignment-safe `memcpy` and extracts the
+  indices in registers. GCC 13.3 emits four packed dword loads per four-row
+  block; all 16 vector FMAs, two chains per row and reduction order remain.
+  There is no new packing format, preprocessing, heap allocation or dispatch
+  rule. The float LUT and scalar tails are unchanged.
+
+  `test_trit_gemv_word_fetch_bounds` checks 344 (K,N) shapes per AVX2/portable
+  build, with protected pages immediately after the activation and packed
+  weight buffers, plus 260 word-load patterns/alignment checks. It also passes
+  ASAN+UBSAN. Replacing the high-byte index with the third byte fails at
+  K=23/N=20, relaxing the vector bound from 23 to 20 faults on the guard page,
+  and shifting the helper's result fails the packed-word check. No tests are
+  parked or weakened; the existing one-/two-/three-/four-query and threaded
+  bit-exact tests remain enabled.
+
+  New `benchmarks/bench_gemv_compare.py` links reference and candidate headers
+  into one process with identical compile flags and alternating timing order.
+  Independent scalar base-3 reference checks run before and after timing;
+  finite wrong outputs and NaNs cause a nonzero exit without a result file.
+  All samples, timestamps, header hashes, flags, host load and best/median/mean
+  are retained in `benchmarks/gemv_word_load_results.json` (one thread) and
+  `benchmarks/gemv_word_load_threads4.json` (four). Three fresh processes per
+  shape, 300 pairs each: one-thread median ratios are 1.017–1.033× (4096²),
+  1.020–1.039× (1536²) and 1.040–1.042× (K=11008/N=4096). Best-time ratios
+  reach 1.314×, not a typical speedup; four-thread medians are mixed
+  (4096²: 0.996–1.055×), so no four-thread gain is claimed. Four compiler-suite
+  tests cover summary arithmetic, bad inputs, real compilation/JSON output and
+  numeric-failure propagation. This benchmark measures only `M == 1`.
+
+  `make bench` regenerated `benchmarks/results.json`: 12.21/16.36/18.72 GMAC/s
+  at 1/2/4 threads, projection **2.89 tok/s**, compiled layer **3.73 tok/s**,
+  four-thread bandwidth **9.48 GB/s** / ceiling **7.18 tok/s**, hence the 15
+  tok/s target remains **FAIL**. One-thread layer split is 25.55 ms matmul,
+  0.082 ms elementwise and 27.22 ms total (93.9% matmul). These are same-run
+  numbers, not a speedup comparison against the older artefact.
+
+* **Historical measured performance (2026-11-18, 4-vCPU shared VM)**: the AVX2
   trit GEMV decodes 5 trits per byte with a 256-entry float LUT and works on
   four output rows per pass, reaching ~8.8–9.3 GMAC/s on one thread and
   19.7–23.0 GMAC/s on four (2.2–2.5×), i.e. 3.9–4.6 GB/s of packed weights:
@@ -196,7 +234,16 @@ real module (see `test_erd_introspection`).
   is 14.8 tok/s (19.5 GB/s measured), so the PRD's 15 tok/s target is only
   reachable *if the decode overhead is removed* — it is not a hardware wall,
   and the honest status is "FAIL today, real headroom".
-* **End-to-end mid-size model** (`benchmarks/bench_midi_lm.py`): a genuine
+* **Current end-to-end remeasurement** (2026-12-02, `make bench-midi`):
+  eager 20.12/28.31/15.00/15.77 tok/s and cached 30.36/33.15/47.48/16.52
+  tok/s at 1/2/3/4 threads. Eager NumPy relative error 1.44e-6, cached 1.47e-6,
+  both PASS; all thread counts share the same hash within each build
+  (`70f5f7de416440e6` eager, `5e3465d5445b9ecc` cached), `nonfinite=0`.
+  The old 62.9/63.6 four-thread figures below are historical, not the current
+  artefact. Four threads are slower than one in this run; only the paired
+  microbenchmark above supports a before/after claim.
+
+* **Historical end-to-end mid-size model** (`benchmarks/bench_midi_lm.py`): a genuine
   275.6M-ternary-parameter decoder (6 layers, d=1536, ffn=6144, V=32000,
   T=1 without KV cache) built with the production packing code, written as a
   153.5 MB `.veloce` file and run from a memory map. The module itself is
@@ -275,11 +322,12 @@ the capabilities come from the trained model.
 
 | Command | What it proves |
 |---------|----------------|
-| `make test` | 41 end-to-end tests (`test_veloce.py`, incl. 4 FR-4.2 thread-consistency tests, a lane-coverage test that fails if a fork sends every item to one worker, numeric coverage for every low-bit kernel, chunked cached-decode mask checks (per-row and garbage-slot), a bit-exactness check between the one-, two-, three- and four-row trit kernels and an `-ffast-math` SiLU saturation regression) + 49 front-end/codegen/packing tests (`test_compiler.py`, incl. 5 for the decoder-module renderer, 5 for the cached-module renderer and 2 guarding the committed benchmark artefact) — compiles and runs real C, checks vs. NumPy. Runs inside an auto-created `.venv` with NumPy installed |
+| `make test` | 42 end-to-end tests (`test_veloce.py`, incl. 4 FR-4.2 thread-consistency tests, a lane-coverage test that fails if a fork sends every item to one worker, numeric coverage for every low-bit kernel, chunked cached-decode mask checks (per-row and garbage-slot), a bit-exactness check between the one-, two-, three- and four-row trit kernels, a guard-page/packed-word GEMV regression and an `-ffast-math` SiLU saturation regression) + 53 front-end/codegen/packing/benchmark tests (`test_compiler.py`, incl. 5 for the decoder-module renderer, 5 for the cached-module renderer, 2 guarding the committed benchmark artefact and 4 for the paired GEMV benchmark) — compiles and runs real C, checks vs. NumPy. Runs inside an auto-created `.venv` with NumPy installed |
 | `make examples` | `run_transformer.py`: compiled transformer layer matches a NumPy reference (max err ~1e-5) |
 | `make kv` | `run_kv_decode.py`: five tokens decoded into a caller-owned KV cache, per-token and cached-attention outputs match NumPy (max err ~1e-6) |
 | `make train` | `train_tiny_lm.py`: trains a ternary classifier with QAT, packs a `.veloce` (92% ternary params), compiles `tiny_lm_cls.vel`, and mmap-deploys it — 32/32 predictions match NumPy |
 | `make demo` | tiny-LM inference demo: ternary weights are 89.9% smaller than fp16 (PRD ≥80% target) |
+| `.venv/bin/python benchmarks/bench_gemv_compare.py --reference-header PATH` | interleaved single-query reference/candidate builds, independent numerical checks, repeated fresh processes and retained per-round JSON samples |
 | `make bench-roofline` | where the trit GEMV's time actually goes: a pure read of the packed bytes, a dense-f32 FMA ceiling, one neuron at a time, and the shipped four-row kernel, on identical data — shows the kernel is decode-bound (22–31% of real peak), not at a memory wall |
 | `make bench-throughput` | real measured throughput vs the PRD targets: trit GEMV GMAC/s, attention GFLOP/s, projected 7B-class tokens/s, memory-bandwidth roofline, footprint and compile-time checks |
 | `make bench-midi` | end-to-end 275.6M-ternary decoder: real `.veloce` weights, mmap'd forward pass, measured tok/s, determinism hash and optional NumPy verification |

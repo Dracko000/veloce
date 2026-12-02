@@ -972,6 +972,14 @@ typedef struct { float *out; const float *x; const uint8_t *w; size_t M, K, N; }
 static inline size_t veloce_trit_phase(size_t K) { return (K % 5 == 0) ? 1 : 5; }
 
 #if defined(VELOCE_HAVE_TRIT_AVX2)
+/* Four consecutive packed bytes, used only after the full-byte bound.
+ * Keep this load alignment-safe: flat rows need not begin at aligned offsets. */
+static inline uint32_t veloce_trit_load4(const uint8_t *w) {
+    uint32_t packed;
+    memcpy(&packed, w, sizeof(packed));
+    return packed;
+}
+
 /* Four rows starting at trit index base, base+stride5*5, base+2*stride5*5,
  * base+3*stride5*5 -- all in the same byte phase. */
 static inline void veloce_trit_dot4_avx2(const float *restrict x, const uint8_t *restrict w,
@@ -1010,10 +1018,14 @@ static inline void veloce_trit_dot4_avx2(const float *restrict x, const uint8_t 
         const __m256 x3 = _mm256_loadu_ps(x + q + 15);
         for (int r = 0; r < VELOCE_TRIT_ROWS; r++) {
             const uint8_t *wr = w + bi + (size_t)r * stride5 + b;
-            acc[r][0] = _mm256_fmadd_ps(x0, _mm256_load_ps(VELOCE_TRIT_LUT_F32[wr[0]]), acc[r][0]);
-            acc[r][1] = _mm256_fmadd_ps(x1, _mm256_load_ps(VELOCE_TRIT_LUT_F32[wr[1]]), acc[r][1]);
-            acc[r][0] = _mm256_fmadd_ps(x2, _mm256_load_ps(VELOCE_TRIT_LUT_F32[wr[2]]), acc[r][0]);
-            acc[r][1] = _mm256_fmadd_ps(x3, _mm256_load_ps(VELOCE_TRIT_LUT_F32[wr[3]]), acc[r][1]);
+            /* One unaligned word fetch, not four dependent byte fetches.
+             * AVX2 targets are little-endian; memcpy avoids alignment and
+             * aliasing assumptions and reads exactly the four full bytes. */
+            const uint32_t packed = veloce_trit_load4(wr);
+            acc[r][0] = _mm256_fmadd_ps(x0, _mm256_load_ps(VELOCE_TRIT_LUT_F32[packed & 255]), acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(x1, _mm256_load_ps(VELOCE_TRIT_LUT_F32[(packed >> 8) & 255]), acc[r][1]);
+            acc[r][0] = _mm256_fmadd_ps(x2, _mm256_load_ps(VELOCE_TRIT_LUT_F32[(packed >> 16) & 255]), acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(x3, _mm256_load_ps(VELOCE_TRIT_LUT_F32[(packed >> 24) & 255]), acc[r][1]);
         }
     }
     for (int r = 0; r < VELOCE_TRIT_ROWS; r++) {
@@ -1196,8 +1208,7 @@ static inline void veloce_trit_dot2x4_avx2(const float *const xs[4],
     size_t b = 0;
     for (; b + 4 <= full && q + 23 <= K; b += 4, q += 20) {
         for (int r = 0; r < 2; r++) {
-            /* One 32-bit fetch per row: the four byte loads the one-row
-             * kernel issues per row cost three extra load slots. */
+            /* One 32-bit fetch per row, as in the one-query kernel. */
             uint32_t u;
             memcpy(&u, w + bi + (size_t)r * stride5 + b, 4);
             const __m256 v0 = _mm256_load_ps(VELOCE_TRIT_LUT_F32[u & 0xff]);

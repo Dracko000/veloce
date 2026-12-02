@@ -147,6 +147,28 @@ continue
 Elementwise `+ - * /` work between same-shape tensors, tensor⊕scalar, and
 2-D⊕1-D (bias broadcast across rows).
 
+## Trit execution paths
+
+`matmul_trit(x, w)` keeps flat base-3 weight storage: element `(n,k)` is
+trit `n*K+k`, byte `(n*K+k)/5`, slot `(n*K+k)%5`. No row padding or weight
+conversion is required. In the AVX2 single-query path, phase-grouped rows share
+activation loads. Each full 20-trit block now fetches four packed bytes per
+output row with one unaligned, alias-safe `memcpy` into a 32-bit word; byte
+extraction selects the existing float LUT. Its two accumulation chains and
+reduction order are unchanged. Vector loads still require 23 remaining
+activations because the last 8-wide load begins at element 15; smaller widths
+and partial bytes use the existing scalar path. The portable fallback and
+multi-query dispatch have the same contracts as before.
+
+The change is internal to the runtime: DSL syntax, shapes, storage and C ABI
+are unchanged. `test_trit_gemv_word_fetch_bounds` checks exact-size buffers
+against guard pages (344 shapes each in AVX2 and portable builds), 256 packed
+word patterns and four unaligned offsets. Existing multi-query and
+thread-count tests still require their original bit-exact comparisons.
+`benchmarks/bench_gemv_compare.py` measures `M == 1` reference/candidate builds
+with alternating order and retained samples; speed is measured, not a
+language guarantee.
+
 ## Semantics & guarantees
 
 * **Deterministic** — identical inputs produce bit-identical outputs *for a

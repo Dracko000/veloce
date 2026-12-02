@@ -122,52 +122,68 @@ No `for`/`while` loops in tensor code. `trit` weights are stored packed
 ## Performance (measured, 4-vCPU dev VM)
 
 `make bench-throughput` runs compiled C against the real `veloce_runtime.h`
-kernels. Representative result:
+kernels. Results below are dated; shared-host load changes absolute rates.
+The current throughput artefact is from 2026-12-02; chunk-comparison rows
+are historical November measurements.
 
 | Metric | Measured | PRD target |
 |--------|----------|------------|
-| trit GEMV 4096×4096 (1 thread → 4 threads) | 9.3 → 24.5 GMAC/s (**2.63× speedup**) | — |
-| trit GEMV read bandwidth | 4.9 GB/s = **26% of peak** (decode-bound, see below) | — |
+| trit GEMV 4096×4096 (1 thread → 4 threads, 2026-12-02) | 12.21 → 18.72 GMAC/s (**1.53× speedup**) | — |
+| trit GEMV read bandwidth (2026-12-02) | 3.74 GB/s = **39% of same-run peak** (decode-bound) | — |
 | trit GEMV, four rows per pass vs one neuron at a time | **1.30–1.34×** median of 3 runs (K = 1024, 1536, 4096) | — |
 | trit GEMV, two tokens per call vs one (shared weight pass) | **1.25–1.41× per token** (4096²: 7.59 → 10.71 GMAC/s, 2.21 → 1.57 ms/token) | — |
 | trit GEMV, four tokens per call vs one (quarter the weight traffic) | **1.63× per token** (4096², one thread: 8.6 → 13.5 GMAC/s per token, 1.94 → 1.19 ms/token) | — |
 | trit GEMV, three tokens per call vs one (a third the weight traffic) | **1.30–1.42× per token** (4096², one thread: 8.7–9.0 → 12.3–12.6 GMAC/s per token) | — |
-| attention block (QK^T + softmax + AV) | ~31–35 GFLOP/s | — |
-| **end-to-end 275.6M ternary decoder** (6L, d=1536, ffn=6144, V=32000) | **25–34 tok/s on one thread, 62.9 tok/s on four** (15.9 ms median; host-load dependent) | — |
-| same model, **KV-cached** decode (32 tokens, 64 slots/layer, 2 tokens/call) | **33.7 tok/s on one thread, 63.6 on four** (15.7 ms/token, verify rel err 1.3e-6) | — |
-| projected 7B-class decode | **3.78 tok/s** (compiled layer: 1.6 tok/s in the same run; host-load dependent) | ≥ 15 tok/s (**4.0× short**) |
-| 7B-shaped layer split (1 thread) | **96–98% matmul**: 25–27 ms matmul vs 0.08 ms elementwise (silu + multiply over F); non-matmul 1.2–4.7% | — |
+| attention block (QK^T + softmax + AV, 2026-12-02) | 29.21 GFLOP/s | — |
+| **end-to-end 275.6M ternary decoder** (2026-12-02, 6L, d=1536, ffn=6144, V=32000) | **20.12 tok/s one thread, 28.31 two, 15.77 four**; verify rel err 1.44e-6 | — |
+| same model, **KV-cached** decode (2026-12-02, 32 tokens, 64 slots/layer, 2 tokens/call) | **30.36 tok/s one thread, 47.48 three, 16.52 four**; verify rel err 1.47e-6 | — |
+| projected 7B-class decode (2026-12-02) | **2.89 tok/s** (compiled layer: 3.73 tok/s; same-run bandwidth ceiling 7.18 tok/s) | ≥ 15 tok/s (**5.19× short**) |
+| 7B-shaped layer split (1 thread, 2026-12-02) | **93.9% matmul**: 25.55 ms matmul, 0.082 ms elementwise, 27.22 ms whole layer; residual includes timing noise | — |
 | weight footprint (7B-class) | 1.3 GB vs 13.2 GB fp16 (90% saved) | ≥ 80% smaller ✅ |
-| compile time | ~4 ms | < 2 s ✅ |
+| compile time (2026-12-02) | 3.14 ms | < 2 s ✅ |
 | heap allocation in generated C | none | zero ✅ |
 
-The 7B-class speed gap is NOT purely memory bandwidth, and the earlier claim
-that the kernel sat at the bandwidth roofline was measurement error. The old
-"streaming peak" was a scalar single-threaded byte-sum loop; the real ceiling
-this VM can stream is **18.8 GB/s at 4 threads** (host-load dependent);
-its roofline is therefore 14.2 tok/s for the 7B class. Against that the trit
-GEMV achieves **4.9 GB/s — 26% of peak**, so it is
-*decode* bound, not bandwidth bound: every packed byte needs a byte load plus
-a 32-byte LUT load for only 5 useful values.
+The 7B-class target remains **FAIL**. In the 2026-12-02 run the four-thread
+streaming probe reaches 9.48 GB/s (7.18 tok/s bandwidth ceiling), while trit
+GEMV streams 3.74 GB/s. These figures are host-state measurements, not hardware
+constants or evidence of a regression against an older unpaired run.
 
-The kernel now works on four output rows per pass. Flat base-3 packing puts
-row j at byte `(j*K)/5` slot `(j*K)%5`, so rows only share an `x` window when
-they are in the same byte phase; the kernel runs rows `j, j+p, j+2p, j+3p`
-(`p = 5/gcd(K,5)`) and feeds one pair of 32-byte `x` loads to four LUT loads
-and four FMAs instead of re-reading `x` for every output neuron. Same-process
-back-to-back measurement puts that at **1.30–1.34×** (median of 3 runs at
-K = 1024/1536/4096), and end to end at 23.6 tok/s versus 22.3. What remains is
-one byte load plus one 32-byte table load per five MACs — about three load
-slots per five MACs on this EPYC, whose 128-bit FP units split 32-byte loads in
-two — so ~3.3 MAC/cycle is the current wall.
-`benchmarks/bench_gemv_roofline.py` measures all of this directly (a dense f32
-FMA runs 1.5–2× the GEMV's MAC rate while reading 4× the bytes). Closing the
-rest is real optimization headroom, not a hardware wall; the 9.5–15.8 tok/s
-roofline printed above is only reachable once the decode stops being the
-bottleneck.
+The kernel groups four output rows that share a byte phase: rows
+`j, j+p, j+2p, j+3p`, with `p = 5/gcd(K,5)`. Its AVX2 inner loop now reads
+four consecutive packed bytes through one alignment-safe 32-bit load per row,
+then selects the same four float-LUT rows and keeps the same two accumulator
+chains and reduction order. Flat base-3 storage, `.veloce` compatibility,
+thread splitting, scalar tails and the portable fallback are unchanged.
 
-Where does a 7B layer's time actually go? `bench_throughput.py --layer-profile`
-now answers that instead of fitting end-to-end times: it compiles the layer and
+`benchmarks/bench_gemv_compare.py` compiles a reference header and the current
+header with identical flags in separate translation units, then alternates
+which runs first in one process. It checks both against scalar base-3 decode
+before and after timing. JSON retains every sample, header hashes and build
+flags, and reports best, median and mean separately. Reproduce the comparison
+against the last pre-change revision with:
+
+```sh
+git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
+.venv/bin/python benchmarks/bench_gemv_compare.py \
+    --reference-header build/reference_runtime.h --rounds 300 --repeats 3 \
+    --json build/gemv_compare.json
+```
+
+The committed `benchmarks/gemv_word_load_results.json` records three fresh
+processes per shape, 300 timed pairs each: one-thread median speedups are
+**1.017–1.033× at 4096²**, **1.020–1.039× at 1536²** and
+**1.040–1.042× at K=11008/N=4096**. Best-time ratios are larger (up to 1.314×),
+so they must not be presented as typical speedups. Four-thread measurements
+in `benchmarks/gemv_word_load_threads4.json` are mixed (4096² median
+0.996–1.055×); no four-thread speedup is claimed. This is a small single-query
+optimization, not a solution to the 7B target. A guard-page regression checks
+344 matrix shapes through both
+AVX2 and portable paths, including partial tiles and widths around the first
+23-element vector-load boundary; three index/bounds mutations fail it.
+
+Historical layer investigation (2026-11-22):
+`bench_throughput.py --layer-profile` answers this without fitting end-to-end
+times: it compiles the layer and
 times it as a whole, then times the same seven trit matmuls one by one and the
 elementwise work separately, all in one process with means over ten
 interleaved repetitions. Result at 1 thread: **25–27 ms in matmuls,
@@ -178,7 +194,7 @@ projection assumed three, so its `GMAC` was 29% too high (202.6M vs 157.3M MACs
 per layer). The layer now runs the real three-matmul SwiGLU shape (`w1`, `w3`,
 `w2`), so its per-token work matches the projection — at the cost of the ~29%
 more real arithmetic that had been missing, which is why the same-run compiled
-figure in `results.json` reads **1.6 tok/s** rather than the pre-fix 3.3–4.4
+figure measured **1.6 tok/s** rather than the pre-fix 3.3–4.4
 (host-load dependent).
 
 The mid-size number is a *real* end-to-end run, not a projection:
@@ -187,15 +203,15 @@ deterministic weights, writes it as a `.veloce` file, renders the module with
 `veloce/lmmodule.py` (the same text as `examples/midi_lm.vel`, which a test
 keeps in sync), compiles it and times the generated C against the mmap'd file.
 `--config D=2048 --config F=5632 --config layers=7` measures a second,
-0.5B-shaped network from the same command; `make bench-midi-05b` does it. On
-one thread the model sustains ~7.7 GMAC/s — the same rate as the standalone
-kernel — so it runs at the kernel's compute roofline, and streams 55 MB of
-packed trits per token at ~1.4 GB/s. Four threads take it to **62.9 tok/s**
-(15.9 ms/token), 2.5× the one-thread rate. Decoding 32 tokens through a
-64-slot per-layer KV cache runs at **63.6 tok/s on four threads** (15.7
-ms/token, 33.7 on one) with a 1.3e-6 relative error against the NumPy
-reference. The cached driver decodes **two
-tokens per call**, so the attention mask carries one row per query row
+0.5B-shaped network from the same command; `make bench-midi-05b` does it.
+In the 2026-12-02 artefact the eager path measures 20.12/28.31/15.00/15.77 tok/s
+at 1/2/3/4 threads; the cache measures 30.36/33.15/47.48/16.52 tok/s.
+Both match NumPy (relative errors 1.44e-6 and 1.47e-6) and hash identically
+across thread counts within each build. Four threads are slower than one in
+this noisy run, unlike the historical 2026-11-20 result (62.9 eager / 63.6
+cached tok/s on four); these independent runs do not measure a kernel speedup.
+The cached driver decodes **two tokens per call**, so the attention mask
+carries one row per query row
 (`i32[T, CT]`) and different rows hide different slots -- a mask read as a
 single broadcast row would change the logits. The two tokens also share one
 weight pass: the two-row GEMV decodes each packed byte and LUT row once and

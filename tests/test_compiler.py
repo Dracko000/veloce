@@ -3,10 +3,15 @@
 
 Run:  python3 tests/test_compiler.py -v
 """
+import argparse
+import importlib.util
+import json
 import os
+from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +49,80 @@ def build_and_run(vel_src, driver_src, extra_arrays="", name="t"):
     if r.returncode != 0:
         raise RuntimeError("run failed: " + r.stderr)
     return r.stdout, res
+
+
+class TestGemvComparison(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(ROOT) / "benchmarks/bench_gemv_compare.py"
+        spec = importlib.util.spec_from_file_location("gemv_compare", path)
+        cls.bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.bench)
+
+    def test_summary_retains_samples_and_reports_spread(self):
+        raw = {"verified_outputs": 8,
+               "samples_ms": [[4.0, 2.0], [2.0, 1.0], [12.0, 3.0]]}
+        result = self.bench.summarize(raw, 5, 4)
+        self.assertEqual(result["samples_ms"], raw["samples_ms"])
+        self.assertEqual(result["reference"]["median_ms"], 4.0)
+        self.assertEqual(result["candidate"]["median_ms"], 2.0)
+        self.assertEqual(result["best_speedup"], 2.0)
+        self.assertEqual(result["median_speedup"], 2.0)
+        self.assertEqual(result["mean_speedup"], 3.0)
+        self.assertAlmostEqual(result["candidate"]["best_gmac_s"], 20 / 1e6)
+
+    def test_rejects_invalid_samples_and_shapes(self):
+        for samples in ([], [[0, 1]], [[1, -1]], [[float("nan"), 1]],
+                        [[1, float("inf")]], [[1]]):
+            with self.subTest(samples=samples), self.assertRaises(ValueError):
+                self.bench.summarize({"samples_ms": samples}, 5, 4)
+        for value in ("0x4", "-1x4", "4", "4x5x6", "999999999x999999999"):
+            with self.subTest(shape=value), self.assertRaises(argparse.ArgumentTypeError):
+                self.bench.shape(value)
+        self.assertEqual(self.bench.shape("31x21"), (31, 21))
+
+    def test_compiles_both_headers_and_records_each_round(self):
+        with tempfile.TemporaryDirectory(prefix="veloce_compare_test_") as tmp:
+            target = Path(tmp) / "result.json"
+            proc = subprocess.run([
+                sys.executable, str(Path(ROOT) / "benchmarks/bench_gemv_compare.py"),
+                "--reference-header", str(Path(RUNTIME) / "veloce_runtime.h"),
+                "--shape", "31x21", "--rounds", "3", "--warmup", "1", "--repeats", "2",
+                "--json", str(target)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(target.read_text())
+            self.assertEqual(report["rounds"], 3)
+            self.assertEqual(report["threads"], 1)
+            self.assertEqual(report["reference_header_sha256"],
+                             report["candidate_header_sha256"])
+            self.assertEqual(len(report["cases"]), 2)
+            self.assertEqual([case["repeat"] for case in report["cases"]], [1, 2])
+            case = report["cases"][0]
+            self.assertEqual(case["verified_outputs"], 42)
+            self.assertEqual(len(case["samples_ms"]), 3)
+            self.assertTrue(all(t > 0 for pair in case["samples_ms"] for t in pair))
+
+    def test_numeric_failure_exits_without_writing_result(self):
+        # A plausible finite wrong value and NaN must both fail. Driver
+        # correctness checks must not inherit the kernels' -ffast-math.
+        for value in ("0.0f", "NAN"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory(
+                    prefix="veloce_bad_reference_") as tmp:
+                header = Path(tmp) / "bad.h"
+                header.write_text(
+                    '#include <stdint.h>\n#include <stddef.h>\n#include <math.h>\n'
+                    'static inline void veloce_matmul_trit(float *o,const float *x,'
+                    'const uint8_t *w,size_t M,size_t K,size_t N) {'
+                    f'for(size_t j=0;j<N;j++)o[j]={value};' + '}\n')
+                target = Path(tmp) / "must_not_exist.json"
+                proc = subprocess.run([
+                    sys.executable, str(Path(ROOT) / "benchmarks/bench_gemv_compare.py"),
+                    "--reference-header", str(header), "--shape", "31x21",
+                    "--rounds", "1", "--warmup", "1", "--repeats", "1", "--json", str(target)],
+                    capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("numeric mismatch kernel=0", proc.stderr)
+                self.assertFalse(target.exists())
 
 
 class TestFrontEnd(unittest.TestCase):

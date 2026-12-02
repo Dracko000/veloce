@@ -43,47 +43,71 @@ authenticated as Dracko000 via `gh`). There is no upstream and no fork.
 
 ### 1. The 7B-class target is still failing
 
-`benchmarks/results.json` (2026-11-22) projects **3.78 tok/s** for the
-7B-class shape against a PRD target of 15 tok/s, with a **14.2 tok/s**
-bandwidth ceiling from the same-run probe (18.8 GB/s at 4 threads). The GEMV
-is decode-bound, not bandwidth-bound: 4.9 GB/s = **26% of the streaming peak**
-after the phase-grouped kernel, i.e. ~3.3 MAC/cycle for 3 load slots per 5
-MACs. Four threads now really do scale the kernel (9.3 → 24.5 GMAC/s, 2.63x;
-host-load dependent) since the chunk-grain fix below, so the remaining ~4x is
-inside the kernel, not in the team.
+Current evidence (`make bench`, 2026-12-02): `benchmarks/results.json`
+projects **2.89 tok/s** for the 7B-class shape against 15 tok/s; the compiled
+layer measures **3.73 tok/s**, and the same-run four-thread read probe is
+**9.48 GB/s**, a **7.18 tok/s** bandwidth ceiling. GEMV reaches
+12.21/16.36/18.72 GMAC/s at 1/2/4 threads (1.53x), 3.74 GB/s = 39% of the
+matching probe. These are shared-host measurements, not a before/after
+comparison with the older 3.78 tok/s projection or 18.8 GB/s probe.
 
-Measuring the per-query shapes (2026-11-21, 4096², one thread, three runs) puts
-a number on what a token can cost: `M == 1` is 8.6 GMAC/s per token, two query
-rows per weight pass 12.9-14.0, and the shipped four-query pass 13.5 (1.63x
-over one row). Four output rows * four query rows is 32 accumulator registers,
-twice what AVX2 has, so a pass cannot get below one byte fetch plus one LUT row
-per twenty MACs -- that is the shape ceiling unless the decode itself changes.
-The single-stream projection is the `M == 1` number, so none of this moves it:
-the ~4x has to come out of the one-row inner loop, not out of chunking.
+The 2026-12-02 single-query word-load change below is a measured small step,
+not completion of this item. A single process now alternates reference and
+candidate kernels; all samples are committed. One-thread median speedups
+across three fresh processes / 300 pairs each are **1.017-1.033x on 4096²**,
+1.020-1.039x on 1536² and 1.040-1.042x on K=11008/N=4096. Best-time ratios
+reach 1.314x, but four-thread medians are mixed (4096²: 0.996-1.055x,
+1536²: 0.934-1.036x), so no four-thread gain is claimed. Reproduce:
 
-Measured 2026-11-22: the layer split (lever (a)) is **not** where the time goes.
-`bench_throughput.py --layer-profile` compiles the 7B-shaped layer and times it
-whole, then times the same seven matmuls one by one and the elementwise work in
-the same process (means over ten interleaved repetitions): at 1 thread the full
-layer is **23.4-27.9 ms of which 23.4-26.7 ms is matmul and 0.05-0.10 ms
-elementwise**, so non-matmul is **1.2-4.7%** across six runs (four threads:
-1.6-4.7%). The earlier inconclusive fits are explained: run-to-run host noise
-of 2-3x was swamping the 2-4% signal, and the same instrumentation found that
-the compiled layer ran a two-matmul MLP while the projection counted three,
-inflating `compiled_layer.GMAC` by 29%. Fixed, and `results.json` regenerated
-(2026-11-22T21:24Z): projected **3.78 tok/s**, compiled layer 1.6 tok/s in the
-same run, roofline 14.2 tok/s at 18.8 GB/s.
+```
+git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
+.venv/bin/python benchmarks/bench_gemv_compare.py --reference-header build/reference_runtime.h --rounds 300 --repeats 3 --json build/gemv_compare.json
+```
 
-What is left is the one-row inner loop.  `M == 3` now shares a weight pass too
-(see Done): a three-query, two-output-row kernel (12 accumulators) runs three
-tokens at 1.40-1.42x one-row-per-token on 4096², bit-identical to three `M == 1`
-passes.  The remaining lever is (b): the `M == 1` kernel itself (8.6-9.3 GMAC/s
-per token at 1 thread, ~3.3 MAC/cycle for three load slots per five MACs) is the
-single-stream number that matters for a 7B token, and nothing so far has moved
-it: the two-, three- and four-query passes only help when a chunk of tokens is
-decoded together.
+Layer profiling still points at the matmuls, not elementwise work. Historical
+2026-11-22 interleaved profiles found full layer 23.4-27.9 ms, matmuls
+23.4-26.7 ms, elementwise 0.05-0.10 ms (non-matmul 1.2-4.7%). The current
+one-thread `make bench` profile reads 27.22 ms total / 25.55 ms matmul /
+0.082 ms elementwise (93.9% matmul; residual includes timing noise). That
+instrumentation also caught and fixed the two-matmul MLP vs three-matmul
+projection mismatch; the benchmark now runs the real SwiGLU work.
+
+What remains: the single-token (`M == 1`) inner loop. It still needs a
+32-byte float-LUT row per five MACs; sharing packed-byte fetches only
+removes part of the load pressure. Two-/three-/four-query weight sharing
+helps chunks, not the single-stream target. Investigate the LUT load/decode
+dependency with paired measurements before choosing the next change; do not
+claim a win from isolated best times. The old three-load-slots-per-five-MAC
+estimate no longer describes every packed-byte fetch after word loading.
 
 ## Done (most recent first)
+
+* **Single-query trit GEMV fetches four packed bytes per load** (2026-12-02).
+  `veloce_trit_dot4_avx2` now uses an alignment-safe four-byte `memcpy` and
+  register byte extraction, preserving flat packing, the float LUT, two
+  accumulator chains, tails and the portable fallback. GCC 13.3 emits four
+  dword fetches for a four-row/20-trit block, with the same 16 vector FMAs.
+  New `benchmarks/bench_gemv_compare.py` links reference/candidate builds into
+  one process, alternates timing order, verifies scalar base-3 reference
+  results before and after timing, and retains every sample plus header
+  hashes/flags/timestamps/host load. Command above: three fresh processes,
+  300 pairs each, one-thread median speedups 1.017-1.033x (4096²),
+  1.020-1.039x (1536²), 1.040-1.042x (K=11008/N=4096). Best-time ratios up to
+  1.314x are not typical speedups. Four-thread results are mixed and retained
+  separately in `benchmarks/gemv_word_load_threads4.json`; no gain claimed.
+  `test_trit_gemv_word_fetch_bounds`: **344 shapes each in AVX2 and portable
+  builds**, guard pages at exact buffer ends, **260 word/alignment checks**,
+  also ASAN+UBSAN clean. Three mutations are detected: wrong high byte fails
+  at K=23/N=20, relaxed vector bound segfaults on the guard page, shifted
+  helper output fails a word check. Four new compiler tests validate paired
+  statistics, argument/timing rejection, real header compilation, and
+  finite-wrong/NaN failure propagation. `make test`: **42 runtime + 53
+  compiler**, up from baseline 41 + 49; no test weakened or parked.
+  `make bench-midi`: eager **28.31 tok/s best thread count (2)**, cached
+  **47.48 tok/s (3)**, relative NumPy errors **1.44e-6 / 1.47e-6** PASS,
+  deterministic hashes across all thread counts; four threads slower than
+  one in this run. The 7B-class item above remains open at 2.89 projected
+  tok/s. README and both language/implementation docs updated in this commit.
 
 * **The determinism claim is now scoped to "within a build", with the
   cross-build caveat stated.** The reference runs are bit-identical across

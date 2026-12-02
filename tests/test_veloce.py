@@ -819,6 +819,101 @@ def test_parallel_for_hands_every_lane_work():
     assert int(f["grain6144"]) <= 77 // 4, "grain forbids a 4-way split: " + midi
 
 
+def test_trit_gemv_word_fetch_bounds():
+    """Four-byte fetches preserve every byte and never cross the input buffers.
+
+    Guard pages follow exactly K activations and ceil(N*K/5) weight bytes.
+    Small widths cover the first vector block's 23-element bound, every byte
+    phase, complete tiles and tail neurons.  Dyadic activations keep the
+    scalar reference exact, so a shifted packed-word index cannot hide in a
+    floating-point tolerance.  Run both the optimized and portable paths.
+    """
+    driver = r"""
+#define _GNU_SOURCE
+#include "veloce_runtime.h"
+#include <sys/mman.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static void *guarded(size_t bytes, void **mapping, size_t *length) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t data = ((bytes + page - 1) / page) * page;
+    *length = data + page;
+    *mapping = mmap(NULL, *length, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (*mapping == MAP_FAILED) { perror("mmap"); exit(2); }
+    if (mprotect((char *)*mapping + data, page, PROT_NONE)) {
+        perror("mprotect"); exit(2);
+    }
+    return (char *)*mapping + data - bytes;
+}
+int main(void) {
+    int words = 0;
+#if defined(VELOCE_HAVE_TRIT_AVX2)
+    void *wm; size_t wn;
+    uint8_t *last = guarded(4, &wm, &wn);
+    for (int i = 0; i < 256; i++) {
+        for (int j = 0; j < 4; j++) last[j] = (uint8_t)(i + 31*j);
+        uint32_t want = (uint32_t)last[0] | ((uint32_t)last[1] << 8)
+                      | ((uint32_t)last[2] << 16) | ((uint32_t)last[3] << 24);
+        if (veloce_trit_load4(last) != want) return 3;
+        words++;
+    }
+    munmap(wm, wn);
+    uint8_t unaligned[12];
+    for (int i = 0; i < 12; i++) unaligned[i] = (uint8_t)(i*23);
+    for (int offset = 0; offset < 4; offset++) {
+        uint32_t word = veloce_trit_load4(unaligned + offset);
+        for (int j = 0; j < 4; j++)
+            if (((word >> (j*8)) & 255) != unaligned[offset+j]) return 4;
+        words++;
+    }
+#endif
+    const size_t widths[] = {0,1,2,3,4,5,6,7,8,9,10,19,20,21,22,23,
+                            24,25,26,27,28,39,40,41,42,43,44,45,
+                            79,80,81,82,83,84,85,86,255,256,257,
+                            1003,1024,1536,4096};
+    const size_t outputs[] = {1,3,4,7,19,20,21,40};
+    int cases = 0;
+    for (size_t ki = 0; ki < sizeof(widths)/sizeof(widths[0]); ki++)
+        for (size_t ni = 0; ni < sizeof(outputs)/sizeof(outputs[0]); ni++) {
+            size_t K = widths[ki], N = outputs[ni], bytes = (K*N+4)/5;
+            void *xm, *pm; size_t xn, pn;
+            float *x = guarded(K*sizeof(float), &xm, &xn);
+            uint8_t *w = guarded(bytes, &pm, &pn);
+            float out[40];
+            for (size_t k = 0; k < K; k++)
+                x[k] = (float)((int)((k*37)%127)-63) / 128.0f;
+            /* Exercise all byte values, including reserved codes 243..255,
+             * using the same modulo-3 decode as the existing float LUT. */
+            for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)(i*131+17);
+            veloce_matmul_trit(out, x, w, 1, K, N);
+            for (size_t j = 0; j < N; j++) {
+                double expected = 0;
+                for (size_t k = 0; k < K; k++) {
+                    size_t e = j*K+k;
+                    expected += (double)x[k] * veloce_unpack_trit(w[e/5], e%5);
+                }
+                if ((double)out[j] != expected) {
+                    printf("word_fetch FAIL K=%zu N=%zu j=%zu got=%a want=%a\n",
+                           K,N,j,(double)out[j],expected);
+                    return 1;
+                }
+            }
+            munmap(xm, xn); munmap(pm, pn); cases++;
+        }
+    printf("word_fetch PASS cases=%d words=%d\n", cases, words);
+    return 0;
+}
+"""
+    source = "module t\ndim A=1\nfn f(x: f32[A]) -> f32[A] { return x }\n"
+    for flags in ([], ["-DVELOCE_NO_AVX2"]):
+        rc, out, err, _ = util.build_and_run(
+            source, driver, extra_flags=["-O3", "-ffast-math", "-DVELOCE_POOL=0", *flags])
+        assert rc == 0, (flags, rc, err, out)
+        assert "word_fetch PASS cases=344" in out, out
+
+
 def test_trit_gemv_phase_grouped_rows():
     """The four-row GEMV groups rows that share a byte *phase*: with the flat
     packing row j starts at slot (j*K)%5, so the kernel runs rows
