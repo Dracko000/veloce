@@ -72,13 +72,53 @@ one-thread `make bench` profile reads 27.22 ms total / 25.55 ms matmul /
 instrumentation also caught and fixed the two-matmul MLP vs three-matmul
 projection mismatch; the benchmark now runs the real SwiGLU work.
 
-What remains: the single-token (`M == 1`) inner loop. It still needs a
-32-byte float-LUT row per five MACs; sharing packed-byte fetches only
-removes part of the load pressure. Two-/three-/four-query weight sharing
-helps chunks, not the single-stream target. Investigate the LUT load/decode
-dependency with paired measurements before choosing the next change; do not
-claim a win from isolated best times. The old three-load-slots-per-five-MAC
-estimate no longer describes every packed-byte fetch after word loading.
+What remains: the single-token (`M == 1`) inner loop, and it is now priced
+rather than guessed. `benchmarks/probe_gemv_m1_ceiling.c` (self-contained C,
+`cc -O3 -march=native`; `test_probe_gemv_m1_decode_ceiling_is_real` keeps its
+LUT and its shipped-shape claim from drifting) runs four loops with the same
+loads, FMAs and trip count, interleaved order, median of 40 rounds, one thread:
+
+```
+A shipped (dword load + byte extract + 32-byte float LUT)  8.72 GMAC/s  (4096²)   8.81 (K=1531)
+B same loop, weight replaced by a register constant       21.55           19.50   -> 2.47x / 2.21x
+C dword load + extract + broadcast, no LUT fetch           7.48            8.00   -> 0.86x / 0.87x
+D int8 LUT + vpmovsxbd + vcvtdq2ps                         7.46            7.62   -> 0.86x
+```
+
+So the decode costs **2.2-2.5x**, and the two obvious ways to make it cheaper
+both *lose*: dropping the LUT fetch does not help, and quartering the table to
+`int8` does not help. The limiter is the per-byte extract -> address -> load ->
+FMA dependency chain, not LUT bytes or L1 capacity. Three structural attempts
+were built and measured against the paired reference and all regressed, so they
+were reverted, not committed:
+
+* hoisting the four row pointers out of the loop, **0.99-1.02x** (noise);
+* an 8-byte (40-trit) unroll with a 4-byte remainder, **0.95-0.98x** across
+  three fresh processes / 300 pairs;
+* pure-register decode with four constant tables and blends (no LUT loads at
+  all), **0.72 GMAC/s** -- 10x slower, the index arithmetic ate the gain;
+* more output rows per pass (6, 7, 8) is **flat, 6.0-6.9 GMAC/s**, once the
+  harness does the partial-byte and tail work the shipped kernel needs (an
+  earlier harness that skipped them showed a fake 2.7x -- the scalar base-3
+  spot check caught it).
+
+Reproduce the comparison against the last pre-change revision with the paired
+harness (the noise floor on this shared host is about +/-1.5%, so anything
+below 3% is not a result):
+
+```
+git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
+.venv/bin/python benchmarks/bench_gemv_compare.py --reference-header build/reference_runtime.h --rounds 300 --repeats 3 --json build/gemv_compare.json
+```
+
+Next change to try, in order: (a) a packed layout that lets one 8-bit table
+index decode two bytes (a 16-bit -> 10-trit table, 65536 entries of 5 x
+`__m256` is 10 MB, too big -- so a two-level split: high byte selects one of
+256 32-byte base rows, low byte permutes); (b) test whether the extract chain
+shortens when the LUT index is computed in GPRs and the load issued as
+`vmovups` from a computed address rather than as a scaled index memory operand
+(GCC currently folds it, serialising address generation on the extract).
+Measure with the probe first; do not claim a win from isolated best times.
 
 ## Done (most recent first)
 

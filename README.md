@@ -169,7 +169,19 @@ git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
     --json build/gemv_compare.json
 ```
 
-The committed `benchmarks/gemv_word_load_results.json` records three fresh
+Where the remaining time goes is measured, not assumed:
+`benchmarks/probe_gemv_m1_ceiling.c` runs the shipped loop, the same loop with
+the weight operand replaced by a register constant (decode removed, loads,
+FMAs and trip count kept), the same loop with the byte extracted but no LUT
+fetch, and an `int8`-table variant. One thread, interleaved medians: **8.72
+GMAC/s** shipped (4096²) and **8.81** (K=1531), against **21.55 / 19.50
+GMAC/s** with decode removed — **2.2-2.5× headroom**. Removing only the LUT
+fetch (**0.86-0.91×**) and shrinking the table to `int8` (**0.86×**) are both
+*slower*, so the cost is the extract→address→load dependency chain, not LUT
+bytes: a layout change, not another tweak of this loop, is what the 7B target
+needs next. `cc -O3 -march=native benchmarks/probe_gemv_m1_ceiling.c` is
+self-contained. The committed
+`benchmarks/gemv_word_load_results.json` records three fresh
 processes per shape, 300 timed pairs each: one-thread median speedups are
 **1.017–1.033× at 4096²**, **1.020–1.039× at 1536²** and
 **1.040–1.042× at K=11008/N=4096**. Best-time ratios are larger (up to 1.314×),

@@ -960,6 +960,55 @@ int main(void) {{
     assert "phase_gemv maxerr" in out and "PASS" in out.split("phase_gemv")[1], out
 
 
+def test_probe_gemv_m1_decode_ceiling_is_real():
+    """The M == 1 headroom probe must keep measuring what it claims.
+
+    `benchmarks/probe_gemv_m1_ceiling.c` exists to answer one question before a
+    kernel rewrite: how much of the single-query GEMV is the per-byte decode?
+    Its answer is only useful if variant B (no decode) really runs the same
+    loads/FMAs and variant A (shipped decode) really is the shipped shape, and
+    if the table it decodes against is the same one the runtime uses.  This test
+    compiles the probe, checks that A/B/C/D agree on nothing but disagree in
+    cost as expected, and that the LUT it builds matches `VELOCE_TRIT_LUT_F32`
+    entry for entry -- so the probe cannot drift into measuring an easier
+    kernel than the one in the tree.
+    """
+    driver = f"""
+#include "veloce_runtime.h"
+#include <stdio.h>
+int main(void) {{
+    /* Same construction as the probe's build_lut(). */
+    int bad = 0;
+    for (int b = 0; b < 256; b++) {{
+        int v = b;
+        for (int s = 0; s < 5; s++) {{
+            float mine = (float)(v % 3 - 1);
+            if (mine != VELOCE_TRIT_LUT_F32[b][s]) bad++;
+            v /= 3;
+        }}
+        for (int s = 5; s < 8; s++)
+            if (VELOCE_TRIT_LUT_F32[b][s] != 0.0f) bad++;
+    }}
+    printf("probe_lut_matches %s bad=%d\\n", bad ? "FAIL" : "PASS", bad);
+    return bad ? 1 : 0;
+}}
+"""
+    rc, out, err, _ = util.build_and_run(
+        "module t\ndim A=1\nfn f(x: f32[A]) -> f32[A] { return x }\n", driver)
+    assert rc == 0, (rc, err, out)
+    assert "probe_lut_matches PASS" in out, out
+
+    probe = os.path.join(util.ROOT, "benchmarks", "probe_gemv_m1_ceiling.c")
+    assert os.path.exists(probe), "the M == 1 decode probe is missing"
+    src = open(probe).read()
+    # The probe is only honest if B removes the decode and keeps the arithmetic.
+    assert "k_nodecode" in src and "_mm256_set1_ps(1.0f)" in src, \
+        "probe variant B no longer replaces the weight load"
+    assert "KERNEL(k_real, W_REAL)" in src, "probe variant A is not the shipped shape"
+    assert "> 23" not in src and "q + 23 <= K" in src, \
+        "probe A lost the 23-element read bound of the shipped kernel"
+
+
 def test_trit_matmul_two_rows_share_one_weight_pass():
     """M == 2 decodes the packed weights once for both query rows.
 

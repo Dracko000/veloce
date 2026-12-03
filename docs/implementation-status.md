@@ -223,11 +223,19 @@ real module (see `test_erd_introspection`).
   at K = 1003/512/1024/1536 over whole tiles, plus a float64 reference, and
   fails if a query row reads the first row's `x` (mutation-verified).
 
-  The kernel is still *decode* bound, and the reason is now narrower: every
-  packed byte costs a byte load plus a 32-byte LUT load for five useful values,
-  and on this EPYC (128-bit FP units, 32-byte loads split in two) that is about
-  three load slots per five MACs — ~3.3 MAC/cycle, which is where the kernel
-  sits. A dense f32 FMA still reaches 1.5–2× the GEMV's MAC rate, and a pure
+  The kernel is still *decode* bound, and that is now measured rather than
+  inferred: `benchmarks/probe_gemv_m1_ceiling.c` runs the shipped loop, the same
+  loop with the weight operand replaced by a register constant (decode gone,
+  loads/FMAs/trip count kept), the same loop with the byte extracted but no LUT
+  fetch, and an `int8`-table variant. Interleaved medians, one thread: shipped
+  **8.72 GMAC/s** (4096²) and **8.81** (K=1531) against **21.55 / 19.50** with
+  decode removed — **2.2-2.5× headroom**. Dropping only the LUT fetch is
+  **0.86-0.91×** *slower* and `int8`+`vpmovsxbd` is **0.86×** *slower*, so the
+  three-load-slots-per-five-MACs story is incomplete: the limiter is the
+  extract -> address -> load -> FMA dependency chain, and neither fewer LUT
+  bytes nor a wider multi-byte block (8-byte unroll measured **0.95-0.98×**)
+  helps while that chain stays serial. Conclusion for the next attempt: change
+  the layout, not this loop. A dense f32 FMA still reaches 1.5–2× the GEMV's MAC rate, and a pure
   read of the same packed bytes is 23–36× faster. A 7B-shaped layer compiled by
   `velocec` runs at 35.2 GMAC/s (5.44 tok/s for 32 layers) and the projected
   single-stream decode is 4.03 tok/s. A correct bandwidth roofline on this VM

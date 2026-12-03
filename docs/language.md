@@ -169,6 +169,18 @@ thread-count tests still require their original bit-exact comparisons.
 with alternating order and retained samples; speed is measured, not a
 language guarantee.
 
+`benchmarks/probe_gemv_m1_ceiling.c` prices the decode instead of guessing at
+it. It runs the shipped loop, the same loop with the weight operand replaced by
+a register constant (decode removed, loads and FMAs and trip count kept), the
+same loop with the byte extracted but the LUT not fetched, and an `int8`-table
+variant. Interleaved medians on this 4-vCPU EPYC: shipped **8.72 GMAC/s**
+(4096²), **8.81** (K=1531) against **21.55 / 19.50 GMAC/s** with decode removed,
+i.e. **2.2-2.5× headroom**. Removing only the LUT fetch (`0.86-0.91×`) and
+shrinking the table to `int8` (`0.86×`) are both *slower*, so the cost is the
+byte-extract-to-address dependency chain feeding the loads, not LUT bytes or
+L1 capacity. That is why the next step on the 7B target is a different data
+layout, not another tweak of this loop.
+
 ## Semantics & guarantees
 
 * **Deterministic** — identical inputs produce bit-identical outputs *for a
