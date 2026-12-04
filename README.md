@@ -169,18 +169,41 @@ git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
     --json build/gemv_compare.json
 ```
 
-Where the remaining time goes is measured, not assumed:
-`benchmarks/probe_gemv_m1_ceiling.c` runs the shipped loop, the same loop with
-the weight operand replaced by a register constant (decode removed, loads,
-FMAs and trip count kept), the same loop with the byte extracted but no LUT
-fetch, and an `int8`-table variant. One thread, interleaved medians: **8.72
-GMAC/s** shipped (4096²) and **8.81** (K=1531), against **21.55 / 19.50
-GMAC/s** with decode removed — **2.2-2.5× headroom**. Removing only the LUT
-fetch (**0.86-0.91×**) and shrinking the table to `int8` (**0.86×**) are both
-*slower*, so the cost is the extract→address→load dependency chain, not LUT
-bytes: a layout change, not another tweak of this loop, is what the 7B target
-needs next. `cc -O3 -march=native benchmarks/probe_gemv_m1_ceiling.c` is
-self-contained. The committed
+Where the remaining time goes is measured, not assumed.
+`benchmarks/probe_gemv_m1_ceiling.c` prices the *headroom*: the shipped loop
+runs at **8.72 GMAC/s** (4096²) and **8.81** (K=1531), against **21.55 / 19.50**
+with the weight operand replaced by a register constant — **2.2-2.5×**.
+
+`benchmarks/probe_gemv_m1_chain.c` then separates the three candidate *causes*
+by changing exactly one thing at a time, keeping the real weight stream, the
+real byte extract, the sixteen LUT loads and the sixteen FMAs of the shipped
+block loop. Interleaved medians as a ratio to shipped, four fresh processes:
+
+```
+4096² (1 thread)                 x vs shipped
+A  shipped, extract -> LUT load      1.00    8.0-8.4 GMAC/s
+Q  index from the loop counter       1.64-1.71
+J  no weight stream (bytes from LCG) 0.97-1.01
+K  LUT masked into one cache line    0.88-0.93
+M  four dwords hoisted before chains 1.03-1.06
+P  one block of lookahead            0.86-0.88
+```
+
+The same ordering holds at K=11008 (**Q 1.72×**, J 0.88×, K 0.88×) and K=1531
+(**Q 1.73×**, J 1.04×, K 0.95×). So the 1.6-1.7× is the *byte extract feeding
+the LUT address*, not the weight bandwidth (J is free) and not the table
+footprint (K is slower, not faster) — the earlier reading that "the LUT fetch
+costs nothing" came from variants that replaced a load with a
+`vpbroadcastd` from a GPR, which is not a freed instruction. GCC emits
+`movzbl`/`salq $5` per byte and folds them into a scaled-index memory operand
+on the `vfmadd231ps`, spilling all eight accumulators to the stack; reordering
+the chain (M, P), widening the loop (two blocks, 0.98-1.03×), a byte-view
+extract (0.90-1.04×) and an `int32` trit table (0.87-0.93×) were all measured
+and none helps. This is a decoder *layout* problem, not a loop-scheduling one.
+`cc -O3 -march=native benchmarks/probe_gemv_m1_chain.c` is self-contained, and
+`test_probe_gemv_m1_chain_isolates_the_extract` compiles and runs it, checks
+A/M/P against a scalar base-3 reference at K=64/203/1003/1531, and fails if Q
+stops isolating the extract or if J/K stop removing what they claim to remove. The committed
 `benchmarks/gemv_word_load_results.json` records three fresh
 processes per shape, 300 timed pairs each: one-thread median speedups are
 **1.017–1.033× at 4096²**, **1.020–1.039× at 1536²** and

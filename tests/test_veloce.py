@@ -2112,6 +2112,81 @@ def vw_pack(w):
     return list(vw.pack_trits(w))
 
 
+
+
+def test_probe_gemv_m1_chain_isolates_the_extract():
+    """The chain probe must keep separating the three candidate causes.
+
+    `probe_gemv_m1_ceiling.c` priced the *headroom* at 2.2-2.5x and its variants
+    C/D were read as "the LUT fetch is free" -- but both replaced the fetch with
+    a `vpbroadcastd` from a GPR, so neither isolated the load.  The chain probe
+    exists so the next rewrite is aimed at a measured cause instead of a guess,
+    and it is only worth having if:
+
+      * A, M and P compute the real dot product and still reproduce a scalar
+        base-3 reference at shapes that exercise the partial first byte, the
+        four-byte loop, the scalar tail and the last partial byte;
+      * Q really keeps the weight loads and the LUT loads (it only drops the
+        extract -> address dependency), so its number is about the chain;
+      * the probe still contains the shipped 23-element read bound and the
+        shipped float LUT shape, so it cannot drift into an easier kernel.
+
+    This runs the probe for real, so a broken probe fails here rather than
+    producing a comfortable number.
+    """
+    probe = os.path.join(util.ROOT, "benchmarks", "probe_gemv_m1_chain.c")
+    assert os.path.exists(probe), "the M == 1 decode chain probe is missing"
+    src = open(probe).read()
+
+    print("\n  -- the six rungs must each remove exactly one thing")
+    for name in ("k_shipped", "k_reg_index", "k_no_stream", "k_small_table",
+                 "k_dwords_first", "k_lookahead"):
+        assert name in src, f"probe lost variant {name}"
+    # Q must still load the weights (otherwise it measures two things at once).
+    assert "sink ^= pk" in src and "if (sink == 0xffffffffu)" in src, \
+        "variant Q no longer keeps the weight loads live"
+    # Q must keep the sixteen LUT loads: four loads per byte, as shipped.
+    q_body = src.split("static void k_reg_index")[1].split("static void k_no_stream")[0]
+    assert q_body.count("_mm256_load_ps(LUT[") == 4, \
+        "variant Q no longer issues the same four LUT loads per weight byte"
+    # ... and the only thing that changed is where the index comes from.
+    assert "_mm256_load_ps(LUT[(b * 4u) & 255])" in q_body, \
+        "variant Q is no longer indexed by the loop counter"
+    assert "ld4(" in q_body, "variant Q no longer loads the packed weight word"
+    # The shipped bound and the shipped table shape must not drift.
+    assert "q + 23 <= K" in src, "probe lost the 23-element read bound"
+    assert "> 23" not in src, "probe changed the shipped read bound"
+    assert "LUT[256][8]" in src, "probe's decode table is no longer 32-byte rows"
+
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "probe_chain")
+        cc = os.environ.get("CC", "cc")
+        r = subprocess.run([cc, "-O3", "-march=native", "-o", out, probe],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, ("the chain probe does not compile", r.stderr)
+        r = subprocess.run([out, "1531", "1536", "9"], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        text = r.stdout
+    print(text)
+    # Every real variant must be checked against the scalar decode, not just
+    # against each other -- a shared bug must not pass.
+    assert "correctness: A/M/P match the scalar base-3 reference" in text, text
+    assert "FAIL" not in text, text
+    # The rungs must still be distinguishable: removing the extract->address
+    # dependency has to be worth well over the host noise floor.
+    rows = {}
+    for line in text.splitlines():
+        m = re.match(r"\s+([AQJKMP])\b.*?\s+([\d.]+)x vs A", line)
+        if m:
+            rows[m.group(1)] = float(m.group(2))
+    assert set(rows) == {"A", "Q", "J", "K", "M", "P"}, rows
+    assert rows["Q"] > 1.3, f"the extract no longer dominates ({rows['Q']:.2f}x) -- re-read the probe"
+    assert rows["J"] < 1.15, f"variant J no longer removes the weight traffic ({rows['J']:.2f}x)"
+    assert rows["K"] < 1.15, f"variant K no longer shrinks the table ({rows['K']:.2f}x)"
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

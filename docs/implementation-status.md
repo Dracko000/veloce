@@ -52,6 +52,23 @@ real module (see `test_erd_introspection`).
   during the kernel; activations are `f32`. Arithmetic in `f32` is not an
   "approximation" of the PRD — it is the standard low-bit inference design
   (quantize storage, accumulate in float).
+* **The single-query (`M == 1`) trit GEMV is decode-latency bound, and the
+  cause is now measured rather than guessed.** `benchmarks/probe_gemv_m1_chain.c`
+  changes one thing at a time inside the shipped block loop (real weight
+  stream, real byte extract, sixteen LUT loads, sixteen FMAs; interleaved
+  medians, four fresh processes, 4096² one thread): removing the extract → LUT
+  address dependency is worth **1.64-1.71×**; removing the weight byte traffic
+  is **0.97-1.01×**; shrinking the 8 KB table into one cache line is
+  **0.88-0.93×**; hoisting the four dwords is **1.03-1.06×**; a one-block
+  lookahead is **0.86-0.88×**. The same ordering holds at K=11008 and K=1531.
+  So the limit is the per-byte extract feeding a scaled-index LUT load (GCC
+  emits `movzbl` + `salq $5` into `vfmadd231ps (base,index)` and spills all
+  eight accumulators), not bandwidth or LUT capacity — the earlier "the LUT
+  fetch is free" reading came from variants that swapped the load for a
+  `vpbroadcastd`, which is not a removed instruction. A two-block unroll
+  (0.98-1.03×), a byte-view extract (0.90-1.04×) and an `int32` trit table
+  (0.87-0.93×) were measured and rejected. Closing this needs a different
+  packed layout (item 1 in `BACKLOG.md`), not another tweak of this loop.
 * **Every PRD dtype is implemented end to end.** `i4`: `pack_i4`/`veloce_pack_i4`
   store two signed nibbles per byte (low nibble = element 2k, high = 2k+1),
   `veloce_matmul_i4` lowers through a 256×4 signed-nibble LUT.

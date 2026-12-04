@@ -72,55 +72,82 @@ one-thread `make bench` profile reads 27.22 ms total / 25.55 ms matmul /
 instrumentation also caught and fixed the two-matmul MLP vs three-matmul
 projection mismatch; the benchmark now runs the real SwiGLU work.
 
-What remains: the single-token (`M == 1`) inner loop, and it is now priced
-rather than guessed. `benchmarks/probe_gemv_m1_ceiling.c` (self-contained C,
-`cc -O3 -march=native`; `test_probe_gemv_m1_decode_ceiling_is_real` keeps its
-LUT and its shipped-shape claim from drifting) runs four loops with the same
-loads, FMAs and trip count, interleaved order, median of 40 rounds, one thread:
+What remains: the single-token (`M == 1`) inner loop. It is now priced *and*
+diagnosed. `benchmarks/probe_gemv_m1_chain.c` changes exactly one thing at a
+time inside the shipped block loop (real weight stream, real byte extract,
+sixteen LUT loads, sixteen FMAs), median of interleaved rounds, four fresh
+processes, one thread:
 
 ```
-A shipped (dword load + byte extract + 32-byte float LUT)  8.72 GMAC/s  (4096²)   8.81 (K=1531)
-B same loop, weight replaced by a register constant       21.55           19.50   -> 2.47x / 2.21x
-C dword load + extract + broadcast, no LUT fetch           7.48            8.00   -> 0.86x / 0.87x
-D int8 LUT + vpmovsxbd + vcvtdq2ps                         7.46            7.62   -> 0.86x
+4096²                            x vs shipped     GMAC/s
+A shipped                            1.00         8.0-8.4
+Q index from the loop counter        1.64-1.71
+J no weight stream (bytes from LCG)  0.97-1.01
+K LUT masked into one cache line     0.88-0.93
+M four dwords hoisted                1.03-1.06
+P one block of lookahead             0.86-0.88
 ```
 
-So the decode costs **2.2-2.5x**, and the two obvious ways to make it cheaper
-both *lose*: dropping the LUT fetch does not help, and quartering the table to
-`int8` does not help. The limiter is the per-byte extract -> address -> load ->
-FMA dependency chain, not LUT bytes or L1 capacity. Three structural attempts
-were built and measured against the paired reference and all regressed, so they
-were reverted, not committed:
+K=11008: Q **1.72x**, J 0.88x, K 0.88x. K=1531: Q **1.73x**, J 1.04x, K 0.95x.
+So the 1.6-1.7x is the **per-byte extract feeding the LUT address**, not the
+weight bandwidth (J costs nothing) and not the table footprint (K is *slower*).
+GCC emits `movzbl %bl,%r14d` / `salq $5,%r14` per byte and folds the result into
+a scaled-index operand of `vfmadd231ps (%rax,%r14)`, and spills all eight
+accumulators to `128..352(%rsp)` inside the loop.
 
-* hoisting the four row pointers out of the loop, **0.99-1.02x** (noise);
-* an 8-byte (40-trit) unroll with a 4-byte remainder, **0.95-0.98x** across
-  three fresh processes / 300 pairs;
-* pure-register decode with four constant tables and blends (no LUT loads at
-  all), **0.72 GMAC/s** -- 10x slower, the index arithmetic ate the gain;
-* more output rows per pass (6, 7, 8) is **flat, 6.0-6.9 GMAC/s**, once the
-  harness does the partial-byte and tail work the shipped kernel needs (an
-  earlier harness that skipped them showed a fake 2.7x -- the scalar base-3
-  spot check caught it).
+The previous run's "the LUT fetch is not the cost, so it is the dependency
+chain" was right, but its evidence was weak: variants C and D there replaced
+the LUT load with a `vpbroadcastd` from a GPR, so they never removed a load --
+they removed the dependency and added an instruction, which is why both
+"lost". The chain probe keeps all sixteen loads in every rung.
 
-Reproduce the comparison against the last pre-change revision with the paired
-harness (the noise floor on this shared host is about +/-1.5%, so anything
-below 3% is not a result):
+Rejected by measurement this run, not committed: hoisting the four dwords
+(1.03-1.06x, inside the +/-1.5% floor plus noise), one-block lookahead
+(0.86-0.88x), a two-block unroll with all eight dwords first (0.98-1.03x
+across three processes), the byte-view extract `((uint8_t*)&pk)[0..3]`
+(0.90-1.04x), and an `int32` trit table with `vcvtdq2ps` (0.87-0.93x).
+Four-thread scaling of the same loop is 1.72x on this shared host, so the
+chain does not get absorbed by more cores either.
 
-```
-git show f5b3232:runtime/veloce_runtime.h > build/reference_runtime.h
-.venv/bin/python benchmarks/bench_gemv_compare.py --reference-header build/reference_runtime.h --rounds 300 --repeats 3 --json build/gemv_compare.json
-```
-
-Next change to try, in order: (a) a packed layout that lets one 8-bit table
-index decode two bytes (a 16-bit -> 10-trit table, 65536 entries of 5 x
-`__m256` is 10 MB, too big -- so a two-level split: high byte selects one of
-256 32-byte base rows, low byte permutes); (b) test whether the extract chain
-shortens when the LUT index is computed in GPRs and the load issued as
-`vmovups` from a computed address rather than as a scaled index memory operand
-(GCC currently folds it, serialising address generation on the extract).
-Measure with the probe first; do not claim a win from isolated best times.
+Next change to try: a packed layout that removes the extract→address
+dependency instead of re-scheduling it. The one shape that still looks
+promising is a **byte-aligned row layout** (pad each row to a whole number of
+bytes so the four rows of a tile start at the same offset), combined with
+`K % 4 == 0` blocks where each 32-bit word is decoded with a single
+`vpshufb` (`_mm256_shuffle_epi8`) from a table indexed once per word instead of
+sixteen times. That changes `.veloce` (a versioned layout flag is needed), so
+prototype it in the probe first, at K=4096 and K=11008, and do not claim a win
+from isolated best times. Do not retry plain reordering or unrolling: both are
+measured dead ends above.
 
 ## Done (most recent first)
+
+* **The `M == 1` decode is priced *and* its cause is isolated: the byte
+  extract, not bandwidth or table size** (2026-12-04).
+  `benchmarks/probe_gemv_m1_chain.c` (new, self-contained C) runs six rungs
+  that each remove exactly one thing from the shipped block loop — real weight
+  stream, real extract, sixteen LUT loads and sixteen FMAs in every rung — and
+  checks the three rungs that compute a real dot product against a scalar
+  base-3 reference at K=64/203/1003/1531. One thread, interleaved medians,
+  four fresh processes, 4096²: shipped **8.0-8.4 GMAC/s**; index taken from
+  the loop counter (extract→address removed) **1.64-1.71x**; weight stream
+  removed **0.97-1.01x**; table masked into one cache line **0.88-0.93x**;
+  dwords hoisted **1.03-1.06x**; one-block lookahead **0.86-0.88x**. K=11008
+  repeats it (Q **1.72x**, J 0.88x, K 0.88x). So the limit is the per-byte
+  `movzbl`+`salq $5` feeding a scaled-index LUT load in `vfmadd231ps`, which
+  spills all eight accumulators — and the previous run's variants C/D never
+  tested this, because replacing the load with a `vpbroadcastd` is not a freed
+  instruction. Five structural rewrites were measured and rejected (dword
+  hoist, lookahead, two-block unroll 0.98-1.03x, byte-view extract 0.90-1.04x,
+  `int32` table 0.87-0.93x); four-thread scaling is 1.72x, so the chain is not
+  absorbed by cores either. New `test_probe_gemv_m1_chain_isolates_the_extract`
+  compiles and runs the probe, verifies A/M/P against the scalar reference at
+  four shapes, and pins that Q keeps the weight loads and all four LUT loads
+  per byte — two mutations are caught (making Q dependent on the byte fails on
+  the "indexed by the loop counter" assertion; halving one tail term fails the
+  numeric reference at K=64/203/1003/1531). Suites 43 → **44 runtime**, 53
+  compiler unchanged. No kernel change was claimed or committed: every
+  candidate lost. README and both docs updated in this commit.
 
 * **Single-query trit GEMV fetches four packed bytes per load** (2026-12-02).
   `veloce_trit_dot4_avx2` now uses an alignment-safe four-byte `memcpy` and
