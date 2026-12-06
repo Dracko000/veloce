@@ -67,8 +67,17 @@ real module (see `test_erd_introspection`).
   fetch is free" reading came from variants that swapped the load for a
   `vpbroadcastd`, which is not a removed instruction. A two-block unroll
   (0.98-1.03×), a byte-view extract (0.90-1.04×) and an `int32` trit table
-  (0.87-0.93×) were measured and rejected. Closing this needs a different
-  packed layout (item 1 in `BACKLOG.md`), not another tweak of this loop.
+  (0.87-0.93×) were measured and rejected. The rescheduling family is now
+  closed by name: variant **R** keeps only four accumulators live (0.87-0.96×,
+  so the spill is not the cost) and variant **S** prefetches the weights
+  (0.87-1.01×, so load latency is not the cost). The one remaining *layout*
+  idea — an 8-row block interleave that decodes base-3 with integer
+  multiply-high instead of a `LUT[byte]` load (`benchmarks/probe_gemv_aludigit.c`)
+  — measures **0.46-0.62×**, so removing the dependent load costs more than it
+  saves once eight live vectors must be scheduled. Closing this needs a packed
+  layout that removes the extract→address work without spilling more
+  accumulators (item 1 in `BACKLOG.md`); every loop-level and 8-row attempt is
+  measured dead.
 * **Every PRD dtype is implemented end to end.** `i4`: `pack_i4`/`veloce_pack_i4`
   store two signed nibbles per byte (low nibble = element 2k, high = 2k+1),
   `veloce_matmul_i4` lowers through a 256×4 signed-nibble LUT.
@@ -347,7 +356,7 @@ the capabilities come from the trained model.
 
 | Command | What it proves |
 |---------|----------------|
-| `make test` | 42 end-to-end tests (`test_veloce.py`, incl. 4 FR-4.2 thread-consistency tests, a lane-coverage test that fails if a fork sends every item to one worker, numeric coverage for every low-bit kernel, chunked cached-decode mask checks (per-row and garbage-slot), a bit-exactness check between the one-, two-, three- and four-row trit kernels, a guard-page/packed-word GEMV regression and an `-ffast-math` SiLU saturation regression) + 53 front-end/codegen/packing/benchmark tests (`test_compiler.py`, incl. 5 for the decoder-module renderer, 5 for the cached-module renderer, 2 guarding the committed benchmark artefact and 4 for the paired GEMV benchmark) — compiles and runs real C, checks vs. NumPy. Runs inside an auto-created `.venv` with NumPy installed |
+| `make test` | 44 end-to-end tests (`test_veloce.py`, incl. 4 FR-4.2 thread-consistency tests, a lane-coverage test that fails if a fork sends every item to one worker, numeric coverage for every low-bit kernel, chunked cached-decode mask checks (per-row and garbage-slot), a bit-exactness check between the one-, two-, three- and four-row trit kernels, a guard-page/packed-word GEMV regression and an `-ffast-math` SiLU saturation regression) + 53 front-end/codegen/packing/benchmark tests (`test_compiler.py`, incl. 5 for the decoder-module renderer, 5 for the cached-module renderer, 2 guarding the committed benchmark artefact and 4 for the paired GEMV benchmark) — compiles and runs real C, checks vs. NumPy. Runs inside an auto-created `.venv` with NumPy installed |
 | `make examples` | `run_transformer.py`: compiled transformer layer matches a NumPy reference (max err ~1e-5) |
 | `make kv` | `run_kv_decode.py`: five tokens decoded into a caller-owned KV cache, per-token and cached-attention outputs match NumPy (max err ~1e-6) |
 | `make train` | `train_tiny_lm.py`: trains a ternary classifier with QAT, packs a `.veloce` (92% ternary params), compiles `tiny_lm_cls.vel`, and mmap-deploys it — 32/32 predictions match NumPy |

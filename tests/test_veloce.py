@@ -2133,14 +2133,19 @@ def test_probe_gemv_m1_chain_isolates_the_extract():
 
     This runs the probe for real, so a broken probe fails here rather than
     producing a comfortable number.
+    * R (rows split into pairs, so only four accumulators stay live) and S
+      (software prefetch of the weight stream) confirm that neither the
+      accumulator spill nor the load latency is the cost either -- both come
+      out slower, which is the point: the extract->address chain is the floor.
+
     """
     probe = os.path.join(util.ROOT, "benchmarks", "probe_gemv_m1_chain.c")
     assert os.path.exists(probe), "the M == 1 decode chain probe is missing"
     src = open(probe).read()
 
-    print("\n  -- the six rungs must each remove exactly one thing")
+    print("\n  -- the rungs must each remove exactly one thing")
     for name in ("k_shipped", "k_reg_index", "k_no_stream", "k_small_table",
-                 "k_dwords_first", "k_lookahead"):
+                 "k_dwords_first", "k_lookahead", "k_pair_split", "k_prefetch"):
         assert name in src, f"probe lost variant {name}"
     # Q must still load the weights (otherwise it measures two things at once).
     assert "sink ^= pk" in src and "if (sink == 0xffffffffu)" in src, \
@@ -2158,33 +2163,88 @@ def test_probe_gemv_m1_chain_isolates_the_extract():
     assert "> 23" not in src, "probe changed the shipped read bound"
     assert "LUT[256][8]" in src, "probe's decode table is no longer 32-byte rows"
 
+    import statistics
     import subprocess
     import tempfile
+
+    def ratios(text):
+        rows = {}
+        for line in text.splitlines():
+            m = re.match(r"\s+([AQJKMPRS])\b.*?\s+([\d.]+)x vs A", line)
+            if m:
+                rows[m.group(1)] = float(m.group(2))
+        return rows
+
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "probe_chain")
         cc = os.environ.get("CC", "cc")
         r = subprocess.run([cc, "-O3", "-march=native", "-o", out, probe],
                            capture_output=True, text=True)
         assert r.returncode == 0, ("the chain probe does not compile", r.stderr)
-        r = subprocess.run([out, "1531", "1536", "9"], capture_output=True, text=True)
-        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        # This is a shared four-core host; a single timing run can be skewed
+        # (the same host load that inflates one rung inflates them all, so the
+        # one-run *ratios* move by tens of percent).  Take the median of three
+        # fresh processes -- the same aggregation BACKLOG uses -- so the
+        # assertion tests the kernel's ordering, not one noisy sample.
+        runs = []
+        for _ in range(3):
+            r = subprocess.run([out, "4093", "4096", "9"], capture_output=True, text=True)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            assert "FAIL" not in r.stdout, r.stdout
+            runs.append(ratios(r.stdout))
         text = r.stdout
     print(text)
+
     # Every real variant must be checked against the scalar decode, not just
     # against each other -- a shared bug must not pass.
-    assert "correctness: A/M/P match the scalar base-3 reference" in text, text
+    assert "correctness: A/M/P/R/S match the scalar base-3 reference" in text, text
     assert "FAIL" not in text, text
+
+    keys = {"A", "Q", "J", "K", "M", "P", "R", "S"}
+    for rr in runs:
+        assert set(rr) == keys, rr
+    rows = {k: statistics.median(rr[k] for rr in runs) for k in keys}
+
     # The rungs must still be distinguishable: removing the extract->address
     # dependency has to be worth well over the host noise floor.
-    rows = {}
-    for line in text.splitlines():
-        m = re.match(r"\s+([AQJKMP])\b.*?\s+([\d.]+)x vs A", line)
-        if m:
-            rows[m.group(1)] = float(m.group(2))
-    assert set(rows) == {"A", "Q", "J", "K", "M", "P"}, rows
     assert rows["Q"] > 1.3, f"the extract no longer dominates ({rows['Q']:.2f}x) -- re-read the probe"
-    assert rows["J"] < 1.15, f"variant J no longer removes the weight traffic ({rows['J']:.2f}x)"
-    assert rows["K"] < 1.15, f"variant K no longer shrinks the table ({rows['K']:.2f}x)"
+    assert rows["J"] < 1.2, f"variant J no longer removes the weight traffic ({rows['J']:.2f}x)"
+    assert rows["K"] < 1.2, f"variant K no longer shrinks the table ({rows['K']:.2f}x)"
+    # R removes the accumulator spill and S removes the load latency; if either
+    # were the cost, it would show up as a speed-up.  Both must stay at/below
+    # shipped (within noise), which is what rules the rescheduling family out.
+    assert rows["R"] < 1.15, f"variant R unexpectedly beat shipped ({rows['R']:.2f}x) -- the spill may be back"
+    assert rows["S"] < 1.15, f"variant S unexpectedly beat shipped ({rows['S']:.2f}x) -- the load latency may matter"
+
+    print("\n  -- the ALU-digit layout probe must also lose, not win")
+    alu = os.path.join(util.ROOT, "benchmarks", "probe_gemv_aludigit.c")
+    assert os.path.exists(alu), "the ALU-digit layout probe is missing"
+    asrc = open(alu).read()
+    # It must test a genuinely different layout: 8-row interleave, ALU decode.
+    assert "_mm256_mullo_epi32" in asrc and "171" in asrc, \
+        "the ALU-digit probe no longer decodes base-3 with multiply-high"
+    assert "winter" in asrc and "* 8" in asrc, \
+        "the ALU-digit probe no longer uses the 8-row interleaved block layout"
+    assert "LUT[256][8]" in asrc, "the ALU-digit probe's 4-row baseline drifted"
+    with tempfile.TemporaryDirectory() as d:
+        aout = os.path.join(d, "probe_alu")
+        cc = os.environ.get("CC", "cc")
+        r = subprocess.run([cc, "-O3", "-march=native", "-o", aout, alu],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, ("the ALU-digit probe does not compile", r.stderr)
+        aruns = []
+        for _ in range(3):
+            r = subprocess.run([aout, "4095", "4096", "9"], capture_output=True, text=True)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            assert "both match the scalar base-3 reference" in r.stdout, r.stdout
+            assert "FAIL" not in r.stdout, r.stdout
+            mm = re.search(r"8-row ALU-digit.*?([\d.]+)x", r.stdout)
+            assert mm, r.stdout
+            aruns.append(float(mm.group(1)))
+        atext = r.stdout
+    print(atext)
+    ratio = statistics.median(aruns)
+    assert ratio < 1.0, f"the 8-row ALU-digit layout beat the shipped LUT loop ({ratio:.2f}x) -- re-open BACKLOG item 1"
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

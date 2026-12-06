@@ -20,9 +20,13 @@
  *                     whole table is one cache line.  Removes only footprint.
  *   M  dwords first : all four row dwords load before the four decode chains.
  *   P  lookahead    : block b+1's dwords load during block b's FMAs.
+ *   R  pair split    : rows 0/1 then 2/3, four accumulators live instead of
+ *                      eight -- tests whether the accumulator spill is the cost.
+ *   S  prefetch      : software prefetch of block b+32 -- tests whether the
+ *                      weight load latency, not the extract, is the cost.
  *
- * A, M and P compute the real dot product and are checked against a scalar
- * base-3 reference for four K values (including a partial first byte, a
+ * A, M, P, R and S compute the real dot product and are checked against a
+ * scalar base-3 reference for four K values (including a partial first byte, a
  * non-multiple-of-five K, and the exact-byte K).  Q/J/K compute garbage on
  * purpose; they exist to price a single effect, not to be kernels.
  *
@@ -276,6 +280,94 @@ static void k_lookahead(const float *restrict x, const uint8_t *restrict w,
     }
 }
 
+
+/* R: two row-pairs, four accumulators at a time.  A keeps 8 accumulators + 4 x
+ * vectors live, which overflows AVX2's 16 YMM registers and makes GCC spill
+ * all eight accumulators to the stack every block.  Here rows 0/1 run to
+ * completion, then rows 2/3, so only four accumulators and four x vectors are
+ * live; the four x loads are simply repeated from L1.  Same weight stream,
+ * same extract, same 16 LUT loads per byte, same FMA order -- only the live
+ * range of the accumulators changes. */
+static void k_pair_split(const float *restrict x, const uint8_t *restrict w,
+                         size_t base, size_t stride5, size_t K, float *restrict out) {
+    for (int r = 0; r < ROWS; r++) out[r] = 0.0f;
+    PROLOGUE()
+    for (int p = 0; p < 2; p++) {
+        __m256 a0[2], a1[2];
+        a0[0] = a0[1] = a1[0] = a1[1] = _mm256_setzero_ps();
+        size_t bb = b, qq = q;
+        for (; bb + 4 <= full && qq + 23 <= K; bb += 4, qq += 20) {
+            const __m256 x0 = _mm256_loadu_ps(x + qq);
+            const __m256 x1 = _mm256_loadu_ps(x + qq + 5);
+            const __m256 x2 = _mm256_loadu_ps(x + qq + 10);
+            const __m256 x3 = _mm256_loadu_ps(x + qq + 15);
+            const uint32_t pk0 = ld4(w + bi + (size_t)(2*p) * stride5 + bb);
+            const uint32_t pk1 = ld4(w + bi + (size_t)(2*p+1) * stride5 + bb);
+            a0[0] = _mm256_fmadd_ps(x0, _mm256_load_ps(LUT[pk0 & 255]), a0[0]);
+            a0[1] = _mm256_fmadd_ps(x1, _mm256_load_ps(LUT[(pk0 >> 8) & 255]), a0[1]);
+            a0[0] = _mm256_fmadd_ps(x2, _mm256_load_ps(LUT[(pk0 >> 16) & 255]), a0[0]);
+            a0[1] = _mm256_fmadd_ps(x3, _mm256_load_ps(LUT[(pk0 >> 24) & 255]), a0[1]);
+            a1[0] = _mm256_fmadd_ps(x0, _mm256_load_ps(LUT[pk1 & 255]), a1[0]);
+            a1[1] = _mm256_fmadd_ps(x1, _mm256_load_ps(LUT[(pk1 >> 8) & 255]), a1[1]);
+            a1[0] = _mm256_fmadd_ps(x2, _mm256_load_ps(LUT[(pk1 >> 16) & 255]), a1[0]);
+            a1[1] = _mm256_fmadd_ps(x3, _mm256_load_ps(LUT[(pk1 >> 24) & 255]), a1[1]);
+        }
+        for (int r = 0; r < 2; r++) {
+            const __m256 s = _mm256_add_ps(r == 0 ? a0[0] : a1[0], r == 0 ? a0[1] : a1[1]);
+            float a = out[2*p + r];
+            REDUCE2(s, a);
+            const uint8_t *wr = w + bi + (size_t)(2*p + r) * stride5;
+            size_t ee = bb, q2 = qq;
+            for (; ee < full; ee++, q2 += 5) {
+                const float *v = LUT[wr[ee]];
+                a += x[q2]*v[0] + x[q2+1]*v[1] + x[q2+2]*v[2]
+                   + x[q2+3]*v[3] + x[q2+4]*v[4];
+            }
+            if (q2 < K) {
+                const float *v = LUT[wr[ee]];
+                for (size_t k = q2, slot = 0; k < K; k++, slot++) a += x[k]*v[slot];
+            }
+            out[2*p + r] = a;
+        }
+    }
+}
+
+
+/* S: the shipped loop plus a software prefetch of block b+PF for each row, so the
+ * weight load that feeds the extract->LUT chain is already in flight.  It adds
+ * no live accumulator or x registers (unlike P's lookahead), so it cannot push
+ * the eight accumulators further into spill. */
+#ifndef PF_AHEAD
+#define PF_AHEAD 32
+#endif
+static void k_prefetch(const float *restrict x, const uint8_t *restrict w,
+                       size_t base, size_t stride5, size_t K, float *restrict out) {
+    __m256 acc[ROWS][2];
+    for (int r = 0; r < ROWS; r++) { acc[r][0] = acc[r][1] = _mm256_setzero_ps(); out[r] = 0.0f; }
+    PROLOGUE()
+    for (; b + 4 <= full && q + 23 <= K; b += 4, q += 20) {
+        const __m256 x0 = _mm256_loadu_ps(x + q), x1 = _mm256_loadu_ps(x + q + 5);
+        const __m256 x2 = _mm256_loadu_ps(x + q + 10), x3 = _mm256_loadu_ps(x + q + 15);
+        if (b + 4 + PF_AHEAD <= full)
+            for (int r = 0; r < ROWS; r++)
+                __builtin_prefetch(w + bi + (size_t)r * stride5 + b + PF_AHEAD, 0, 1);
+        for (int r = 0; r < ROWS; r++) {
+            const uint32_t pk = ld4(w + bi + (size_t)r * stride5 + b);
+            acc[r][0] = _mm256_fmadd_ps(x0, _mm256_load_ps(LUT[pk & 255]), acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(x1, _mm256_load_ps(LUT[(pk >> 8) & 255]), acc[r][1]);
+            acc[r][0] = _mm256_fmadd_ps(x2, _mm256_load_ps(LUT[(pk >> 16) & 255]), acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(x3, _mm256_load_ps(LUT[(pk >> 24) & 255]), acc[r][1]);
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        const __m256 s = _mm256_add_ps(acc[r][0], acc[r][1]);
+        float a = out[r];
+        REDUCE2(s, a);
+        FINISH(r, a);
+        out[r] = a;
+    }
+}
+
 typedef void (*kernel)(const float *, const uint8_t *, size_t, size_t, size_t, float *);
 
 static void drive(kernel f, float *out, const float *x, const uint8_t *w,
@@ -319,16 +411,16 @@ static int verify(void) {
         if (!x || !w) { fprintf(stderr, "allocation failed\n"); return 1; }
         for (size_t i = 0; i < K; i++) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; x[i] = (float)((int)(rng >> 8) % 2001 - 1000) / 1000.0f; }
         for (size_t i = 0; i < (N * K + 4) / 5; i++) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; w[i] = (uint8_t)(rng >> 7); }
-        kernel fs[3] = { k_shipped, k_dwords_first, k_lookahead };
-        const char *nm[3] = { "A shipped", "M dwords_first", "P lookahead" };
-        float got[3][40];
-        for (int v = 0; v < 3; v++) { memset(got[v], 0, sizeof got[v]); drive(fs[v], got[v], x, w, K, N); }
+        kernel fs[5] = { k_shipped, k_dwords_first, k_lookahead, k_pair_split, k_prefetch };
+        const char *nm[5] = { "A shipped", "M dwords_first", "P lookahead", "R pair_split", "S prefetch" };
+        float got[5][40];
+        for (int v = 0; v < 5; v++) { memset(got[v], 0, sizeof got[v]); drive(fs[v], got[v], x, w, K, N); }
         const size_t period = (K % 5 == 0) ? 1 : 5, tile = ROWS * period, stride5 = period * K / 5;
         for (size_t t0 = 0; t0 + tile <= N; t0 += tile)
             for (size_t ph = 0; ph < period; ph++)
                 for (int r = 0; r < ROWS; r++) {
                     const double want = ref_dot(x, w, (t0 + ph) * K, stride5, K, (size_t)r);
-                    for (int v = 0; v < 3; v++) {
+                    for (int v = 0; v < 5; v++) {
                         const size_t j = t0 + ph + (size_t)r * period;
                         const double e = fabs((double)got[v][j] - want);
                         if (!(e <= 1e-3 + 1e-5 * fabs(want))) {
@@ -341,7 +433,7 @@ static int verify(void) {
         free(x); free(w);
     }
     printf("correctness: %s\n",
-           bad ? "FAIL" : "A/M/P match the scalar base-3 reference at K=64,203,1003,1531");
+           bad ? "FAIL" : "A/M/P/R/S match the scalar base-3 reference at K=64,203,1003,1531");
     return bad;
 }
 
@@ -361,16 +453,16 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < K; i++) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; x[i] = (float)((int)(rng >> 8) % 2001 - 1000) / 1000.0f; }
     for (size_t i = 0; i < (N * K + 4) / 5; i++) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; w[i] = (uint8_t)(rng >> 7); }
 
-    static const char *nm[6] = {
+    static const char *nm[8] = {
         "A shipped (extract->LUT)", "Q index from loop counter",
         "J no weight stream", "K table in one cache line",
-        "M dwords hoisted", "P one block lookahead"
+        "M dwords hoisted", "P one block lookahead", "R pair_split", "S prefetch"
     };
-    kernel fs[6] = { k_shipped, k_reg_index, k_no_stream, k_small_table, k_dwords_first, k_lookahead };
-    static double t[6][200];
+    kernel fs[8] = { k_shipped, k_reg_index, k_no_stream, k_small_table, k_dwords_first, k_lookahead, k_pair_split, k_prefetch };
+    static double t[8][200];
     for (int rd = 0; rd < rounds; rd++)
-        for (int i = 0; i < 6; i++) {
-            const int k = (i + rd) % 6;            /* rotate: none is always first */
+        for (int i = 0; i < 8; i++) {
+            const int k = (i + rd) % 8;            /* rotate: none is always first */
             const double t0 = now_s();
             drive(fs[k], out, x, w, K, N);
             t[k][rd] = now_s() - t0;
@@ -378,7 +470,7 @@ int main(int argc, char **argv) {
     const size_t period = (K % 5 == 0) ? 1 : 5;
     const double macs = (double)(N / (ROWS * period)) * (ROWS * period) * (double)K;
     printf("K=%zu N=%zu, %d interleaved rounds (median)\n", K, N, rounds);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         for (int a = 0; a < rounds; a++)
             for (int b2 = a + 1; b2 < rounds; b2++)
                 if (t[i][b2] < t[i][a]) { double m = t[i][a]; t[i][a] = t[i][b2]; t[i][b2] = m; }

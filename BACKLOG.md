@@ -109,18 +109,60 @@ across three processes), the byte-view extract `((uint8_t*)&pk)[0..3]`
 Four-thread scaling of the same loop is 1.72x on this shared host, so the
 chain does not get absorbed by more cores either.
 
-Next change to try: a packed layout that removes the extract→address
-dependency instead of re-scheduling it. The one shape that still looks
-promising is a **byte-aligned row layout** (pad each row to a whole number of
-bytes so the four rows of a tile start at the same offset), combined with
-`K % 4 == 0` blocks where each 32-bit word is decoded with a single
-`vpshufb` (`_mm256_shuffle_epi8`) from a table indexed once per word instead of
-sixteen times. That changes `.veloce` (a versioned layout flag is needed), so
-prototype it in the probe first, at K=4096 and K=11008, and do not claim a win
-from isolated best times. Do not retry plain reordering or unrolling: both are
-measured dead ends above.
+The **rescheduling** family is now closed by name, still in
+`probe_gemv_m1_chain.c` (2026-12-06, one thread, interleaved medians, 4096²):
+variant **R** runs rows in pairs so only four accumulators stay live, removing
+the eight-way spill — **0.80-0.96x** (K=1531 0.80x, K=4093 0.92x), so the spill
+is not the cost; variant **S** software-prefetches the weight stream by 32 bytes
+— **0.86-1.01x** (K=4093 0.93x), so load latency is not the cost either. Both
+slower or flat, which is the point: prefetching or freeing registers cannot
+beat a chain whose real cost is the `movzbl`/`salq`→LUT-address work itself.
+
+The one **layout** idea left was tested in the new `probe_gemv_aludigit.c`: an
+8-row block interleave where each 32-bit weight word feeds eight lanes and the
+base-3 digits are decoded with `vpmulld`/`vpsrld` (`*(x*171)>>9` division by 3)
+instead of a `LUT[byte]` load — i.e. the dependent load is *removed*, only
+ALU remains. It loses badly: **0.46-0.62x** (K=4095 0.54x, K=11010 0.46x),
+worse at larger K. Eight live accumulator/pack lanes cost more than the load
+they replace. So "remove the dependent load with a different layout" does not
+pay either: the shipped 4-row float-LUT loop beats both rescheduling and the
+load-free 8-row ALU decode.
+
+Next change to try (unknown still): the open shape was a **byte-aligned row
+layout** with `K % 4 == 0` blocks decoded by a single `vpshufb`
+(`_mm256_shuffle_epi8`) indexed once per word instead of sixteen times. Before
+building it, note that the ALU-digit result is a warning: an 8-row load-free
+decode already loses 1.6-2.2x, so any new layout must keep the four-accumulator
+working set small. Prototype any candidate in `probe_gemv_aludigit.c` or a
+sibling probe first, at K≈4096 and K≈11008, interleaved medians, and do not
+claim a win from isolated best times. Do not retry plain reordering, unrolling,
+pair-split, prefetch, or the 8-row ALU-digit layout: all are measured dead ends
+above.
 
 ## Done (most recent first)
+
+* **The rescheduling *and* 8-row-load-free families are measured dead ends for
+  the `M == 1` GEMV, with numbers** (2026-12-06).
+  `benchmarks/probe_gemv_m1_chain.c` gained two rungs: **R** runs the four rows
+  as two pairs so only four accumulators stay live (removes the eight-way spill
+  GCC emits), **S** software-prefetches the weight stream by 32 bytes (removes
+  the load latency). One thread, interleaved medians, 4096²: R **0.92x**, S
+  **0.93x**; K=1531 R 0.80x, S 0.86x; K=4093 R 0.92x, S 0.93x — both slower or
+  flat, so neither the accumulator spill nor the load latency is the cost. New
+  `benchmarks/probe_gemv_aludigit.c` tests the last *layout* idea: an 8-row
+  block interleave where each 32-bit word feeds eight lanes and base-3 digits
+  are decoded with `vpmulld`/`vpsrld` (multiply-high division by 3) instead of
+  a `LUT[byte]` load — the dependent load is gone, only ALU remains. It loses
+  at every shape: **0.54x** at K=4095 and **0.46x** at K=11010 (both kernels
+  verified against a scalar base-3 reference). Eight live vectors cost more
+  than the load they replace, so "remove the load with a different layout" does
+  not pay either; the shipped 4-row float-LUT loop beats both. The test
+  `test_probe_gemv_m1_chain_isolates_the_extract` now compiles and runs both
+  probes, checks A/M/P/R/S against the scalar reference, and fails if R or S
+  (or the 8-row ALU layout) ever beat shipped. Suites stay **44 runtime + 53
+  compiler** (no new test file, the existing probe test was extended), all
+  green. No kernel change was claimed or committed: every candidate lost.
+  README, `docs/implementation-status.md` and BACKLOG updated in this commit.
 
 * **The `M == 1` decode is priced *and* its cause is isolated: the byte
   extract, not bandwidth or table size** (2026-12-04).
