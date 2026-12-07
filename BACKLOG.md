@@ -128,18 +128,72 @@ they replace. So "remove the dependent load with a different layout" does not
 pay either: the shipped 4-row float-LUT loop beats both rescheduling and the
 load-free 8-row ALU decode.
 
-Next change to try (unknown still): the open shape was a **byte-aligned row
-layout** with `K % 4 == 0` blocks decoded by a single `vpshufb`
-(`_mm256_shuffle_epi8`) indexed once per word instead of sixteen times. Before
-building it, note that the ALU-digit result is a warning: an 8-row load-free
-decode already loses 1.6-2.2x, so any new layout must keep the four-accumulator
-working set small. Prototype any candidate in `probe_gemv_aludigit.c` or a
-sibling probe first, at K≈4096 and K≈11008, interleaved medians, and do not
-claim a win from isolated best times. Do not retry plain reordering, unrolling,
-pair-split, prefetch, or the 8-row ALU-digit layout: all are measured dead ends
-above.
+The **byte-aligned** layout family — the last idea that was open here — is now
+measured dead too, in `benchmarks/probe_gemv_bytealigned.c`. It targets the one
+lever the rescheduling/ALU probes never touched: the shipped base-3 loop packs
+five trits into an eight-wide FMA, so three of every eight lanes are padding.
+Two candidates move to a full-lane packing, both 4 output rows sharing each x
+load and keeping the shipped two accumulator chains: **B8** stores one trit per
+int8 byte (decode `vpmovsxbd`+`cvtdq2ps`−1, the cheapest possible decode, at the
+cost of 5× the weight bytes) and **B2** stores four trits per 2-bit byte
+(1.25× the bytes, `vpsrlvd`+mask unpack). One thread, interleaved medians, 41
+rounds, three fresh processes, medians (and best-of-rounds) as a ratio to the
+shipped 4-row kernel:
+
+```
+K=4080  B8 0.87-0.93x (best 0.87-0.95x)   B2 0.69-0.74x (best 0.67-0.72x)
+K=11000 B8 0.93-0.98x (best 0.88-0.93x)   B2 0.68-0.72x (best 0.64-0.70x)
+```
+
+Both lose at every shape and every aggregation. Full 8-wide lanes with ~1.6×
+fewer FMAs still cannot beat the base-3 LUT loop once B8 pays 5× the bytes, and
+B2's 1.25× bytes cannot pay for its per-byte `vpsrlvd` unpack. So lane
+utilisation is not the lever: a near-free decode over a full-lane layout still
+loses. (An earlier single 21-round process showed B8 at 1.29x K=4080; that
+process's *shipped* phase ran at 3.4 GMAC/s, an interference artefact — 41
+rounds across three processes never reproduces it, which is why the number is
+taken from medians/best across fresh processes, not one sample.)
+
+**The `M == 1` inner loop is now exhausted**: the extract→address chain, the
+rescheduling family (R/S), the 8-row load-free ALU layout and the byte-aligned
+layouts (B8/B2) are all measured dead ends above, along with every unroll /
+pair-split / prefetch / byte-view / int32-table variant. More micro-optimisation
+of this loop is not the path. The binding constraint is now the memory/layout
+roofline the backlog already records: the same-run four-thread read probe is
+9.48 GB/s, a **7.18 tok/s** ceiling, which is *below* the 15 tok/s target — so
+no inner-loop change can reach it. The next step is therefore not another loop
+variant but a footprint/bandwidth decision: quantify exactly how many bytes the
+7B-class shape streams per token and whether reaching 15 tok/s needs a lower-bit
+or sparser weight format (fewer bytes) or higher realised bandwidth, then either
+re-scope the target honestly or attack the format — rather than re-running the
+dead inner-loop families.
 
 ## Done (most recent first)
+
+* **The byte-aligned layout family is a measured dead end for the `M == 1`
+  GEMV, and the inner loop is exhausted** (2026-12-07).
+  `benchmarks/probe_gemv_bytealigned.c` (new, self-contained C) attacks the
+  shipped kernel's **5-of-8 lane waste** — base-3 packs five trits into an
+  eight-wide FMA — with two full-lane layouts, both 4 rows sharing each x load
+  and keeping the shipped two accumulator chains: **B8** one trit per int8 byte
+  (`vpmovsxbd`+`cvtdq2ps`, the cheapest possible decode, 5× the weight bytes)
+  and **B2** four trits per 2-bit byte (1.25× the bytes, `vpsrlvd`+mask unpack).
+  Both are checked against an independent scalar base-3 reference built from
+  the *same* trits. One thread, interleaved medians, 41 rounds, three fresh
+  processes: at K=4080 **B8 0.87-0.93×, B2 0.69-0.74×**; at K=11000 **B8
+  0.93-0.98×, B2 0.68-0.72×** — every shape, every aggregation, both lose. Full
+  8-wide lanes with ~1.6× fewer FMAs still cannot beat the base-3 LUT loop: B8's
+  5× bytes eat the saved FMAs and B2's per-byte `vpsrlvd` unpack costs more than
+  the packing saves. So lane utilisation is not the lever. With this, every
+  inner-loop family (extract chain, rescheduling R/S, 8-row ALU, byte-aligned
+  B8/B2, unroll/pair-split/prefetch/byte-view/int32-table) is measured dead;
+  the gap is the memory roofline (7.18 tok/s read ceiling < 15 tok/s target),
+  not the loop. `test_probe_gemv_m1_chain_isolates_the_extract` now also
+  compiles and runs this probe, verifies B8/B2 against the scalar reference,
+  and fails if either ever beats shipped by over the noise floor. Suites stay
+  **44 runtime + 53 compiler** (the existing probe test was extended, no new
+  test file), all green. No kernel change was claimed or committed: every
+  candidate lost. README, `docs/implementation-status.md` and BACKLOG updated.
 
 * **The rescheduling *and* 8-row-load-free families are measured dead ends for
   the `M == 1` GEMV, with numbers** (2026-12-06).

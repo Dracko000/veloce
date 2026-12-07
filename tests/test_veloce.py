@@ -2246,6 +2246,52 @@ def test_probe_gemv_m1_chain_isolates_the_extract():
     ratio = statistics.median(aruns)
     assert ratio < 1.0, f"the 8-row ALU-digit layout beat the shipped LUT loop ({ratio:.2f}x) -- re-open BACKLOG item 1"
 
+    print("\n  -- the byte-aligned layout family must also lose, not win")
+    ba = os.path.join(util.ROOT, "benchmarks", "probe_gemv_bytealigned.c")
+    assert os.path.exists(ba), "the byte-aligned layout probe is missing"
+    bsrc = open(ba).read()
+    # It must test the *layout* lever the rescheduling/ALU probes never touched:
+    # full 8-wide lanes from a non-base-3 packing.  B8 = one trit per byte,
+    # B2 = four trits per 2-bit byte.
+    assert "byte-per-trit" in bsrc and "2-bit packed" in bsrc, \
+        "the byte-aligned probe no longer covers both layouts"
+    assert "_mm256_cvtepi8_epi32" in bsrc, "B8 no longer sign-extends one-trit bytes"
+    b2_body = bsrc.split("static void b2_4row")[1].split("static void ref_flat")[0]
+    assert "_mm256_srlv_epi32" in b2_body and "_mm256_and_si256" in b2_body, \
+        "B2 no longer unpacks 2-bit fields with a variable shift + mask"
+    assert "LUT[256][8]" in bsrc, "the byte-aligned probe's shipped baseline drifted"
+
+    def medratio(text, tag):
+        mm = re.search(tag + r".*?\s([\d.]+)x \| best", text)
+        assert mm, text
+        return float(mm.group(1))
+
+    with tempfile.TemporaryDirectory() as d:
+        bout = os.path.join(d, "probe_ba")
+        cc = os.environ.get("CC", "cc")
+        r = subprocess.run([cc, "-O3", "-march=native", "-o", bout, ba],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, ("the byte-aligned probe does not compile", r.stderr)
+        b8runs, b2runs = [], []
+        for _ in range(3):
+            r = subprocess.run([bout, "4080", "4096", "9"], capture_output=True, text=True)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            assert "shipped / B8 / B2 all match the scalar base-3 reference" in r.stdout, r.stdout
+            assert "FAIL" not in r.stdout, r.stdout
+            b8runs.append(medratio(r.stdout, r"B8\s+byte-per-trit"))
+            b2runs.append(medratio(r.stdout, r"B2\s+2-bit packed"))
+        btext = r.stdout
+    print(btext)
+    b8 = statistics.median(b8runs)
+    b2 = statistics.median(b2runs)
+    # Eliminating the shipped kernel's 5-of-8 lane waste fails to pay: B8's
+    # minimised decode (vpmovsxbd + cvtdq2ps) over 5x the bytes still loses,
+    # and B2's cheaper bytes cannot pay for its per-byte unpack.  If either
+    # ever beats shipped by well over the noise floor, the family needs a
+    # second look (a real win would be >=1.3x, as the chain probe's Q shows).
+    assert b8 < 1.10, f"the byte-per-trit layout beat shipped ({b8:.2f}x) -- re-open BACKLOG item 1"
+    assert b2 < 1.10, f"the 2-bit layout beat shipped ({b2:.2f}x) -- re-open BACKLOG item 1"
+
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 

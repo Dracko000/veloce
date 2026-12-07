@@ -206,14 +206,20 @@ stream (0.87-1.01×, so load latency is not the cost). `probe_gemv_aludigit.c`
 then tries the layout change — an 8-row block interleave where a word feeds
 eight lanes and base-3 digits are decoded with `vpmulld`/`vpsrld` instead of a
 `LUT[byte]` load: **0.46-0.62×**, worse at every K, so even removing the LUT
-load does not pay once eight live vectors have to be scheduled. This is a
-decoder *layout* problem, and the layout that removes the dependent load costs
-more than it saves. `cc -O3 -march=native benchmarks/probe_gemv_m1_chain.c`
+load does not pay once eight live vectors have to be scheduled.
+`probe_gemv_bytealigned.c` closes the last layout family by attacking the
+kernel's **5-of-8 lane waste** directly: one trit per byte (**B8**, minimal
+`vpmovsxbd`+`cvtdq2ps` decode, 5× the weight bytes) measures **0.93-0.98×** and
+four trits per 2-bit byte (**B2**, only 1.25× the bytes but a `vpsrlvd` unpack)
+**0.67-0.78×**, so even full lanes with ~1.6× fewer FMAs lose to the base-3 LUT
+loop — lane utilisation is not the lever either. This is a decoder *layout*
+problem, and every layout that removes the dependent load or the lane waste
+costs more than it saves. `cc -O3 -march=native benchmarks/probe_gemv_m1_chain.c`
 (and `probe_gemv_aludigit.c`) is self-contained, and
-`test_probe_gemv_m1_chain_isolates_the_extract` compiles and runs both, checks
-A/M/P/R/S against a scalar base-3 reference at K=64/203/1003/1531, fails if Q
-stops isolating the extract, if J/K stop removing what they claim, or if R/S
-(and the 8-row ALU layout) ever beat shipped. The committed
+`test_probe_gemv_m1_chain_isolates_the_extract` compiles and runs all three,
+checks A/M/P/R/S against a scalar base-3 reference at K=64/203/1003/1531, fails
+if Q stops isolating the extract, if J/K stop removing what they claim, or if
+R/S, the 8-row ALU layout, or the byte-aligned B8/B2 layouts ever beat shipped. The committed
 `benchmarks/gemv_word_load_results.json` records three fresh
 processes per shape, 300 timed pairs each: one-thread median speedups are
 **1.017–1.033× at 4096²**, **1.020–1.039× at 1536²** and

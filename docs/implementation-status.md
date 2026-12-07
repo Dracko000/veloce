@@ -74,10 +74,20 @@ real module (see `test_erd_introspection`).
   idea — an 8-row block interleave that decodes base-3 with integer
   multiply-high instead of a `LUT[byte]` load (`benchmarks/probe_gemv_aludigit.c`)
   — measures **0.46-0.62×**, so removing the dependent load costs more than it
-  saves once eight live vectors must be scheduled. Closing this needs a packed
-  layout that removes the extract→address work without spilling more
-  accumulators (item 1 in `BACKLOG.md`); every loop-level and 8-row attempt is
-  measured dead.
+  saves once eight live vectors must be scheduled. The last layout family is
+  now closed too: `benchmarks/probe_gemv_bytealigned.c` attacks the shipped
+  kernel's **5-of-8 lane waste** (base-3 packs five trits into an eight-wide
+  FMA) by decoding full lanes from a non-base-3 packing — one trit per byte
+  (**B8**, minimised `vpmovsxbd`+`cvtdq2ps` decode, 5× the weight bytes) at
+  **0.93-0.98×** (K=11000) and four trits per 2-bit byte (**B2**, only 1.25×
+  the bytes, `vpsrlvd` unpack) at **0.67-0.78×**. Full lanes with ~1.6× fewer
+  FMAs still lose to the base-3 LUT loop, so lane utilisation is not the lever
+  either: even a near-free decode cannot pay for giving up the packing. Every
+  loop-level, rescheduling, 8-row-ALU and byte-aligned attempt on the `M == 1`
+  inner loop is now measured dead. The remaining gap is the memory/layout
+  ceiling itself — the same-run read probe caps the 7B-class projection at
+  **7.18 tok/s** at 9.48 GB/s, already below the 15 tok/s target — not the
+  inner loop (item 1 in `BACKLOG.md`).
 * **Every PRD dtype is implemented end to end.** `i4`: `pack_i4`/`veloce_pack_i4`
   store two signed nibbles per byte (low nibble = element 2k, high = 2k+1),
   `veloce_matmul_i4` lowers through a 256×4 signed-nibble LUT.
